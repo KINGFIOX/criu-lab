@@ -1,0 +1,69 @@
+name: build-rpm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  rpm:
+    runs-on: ubuntu-latest
+    container:
+      image: openeuler/openeuler:24.03-lts-sp2
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y --nogpgcheck \
+            rpm-build rpmdevtools shadow-utils gcc make git tar \
+            protobuf-c-devel protobuf-devel protobuf-compiler \
+            libnl3-devel libnet-devel libcap-devel libcap-ng-devel \
+            libselinux-devel libbsd-devel libuuid-devel libaio-devel \
+            python3-devel python3-setuptools python3-pip python3-wheel \
+            python3-protobuf python3-PyYAML
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Sync package version with tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          echo "Release version: $VER"
+          sed -i "s/^Version:.*/Version:        ${VER}/" rpm/criu/criu.spec
+          sed -i "s/^Version:.*/Version:        ${VER}/" rpm/ckptd/ckptd.spec
+          sed -i "s/^version = \".*\"/version = \"${VER}\"/" ckptd/pyproject.toml
+          echo "--- criu.spec ---"; grep '^Version:' rpm/criu/criu.spec
+          echo "--- ckptd.spec ---"; grep '^Version:' rpm/ckptd/ckptd.spec
+          echo "--- pyproject.toml ---"; grep '^version' ckptd/pyproject.toml
+
+      - name: Create unprivileged builder user
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Build criu RPM
+        run: su builder -c "cd $GITHUB_WORKSPACE && bash rpm/build.sh criu"
+
+      - name: Build ckptd RPM
+        run: su builder -c "cd $GITHUB_WORKSPACE && bash rpm/build.sh ckptd"
+
+      - name: Attach RPMs to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rpm/rpmbuild/RPMS/**/*.rpm
+            rpm/rpmbuild/SRPMS/**/*.rpm
+
+      - name: Upload RPMs as artifact (manual dispatch fallback)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpms
+          path: |
+            rpm/rpmbuild/RPMS/**/*.rpm
+            rpm/rpmbuild/SRPMS/**/*.rpm
+          if-no-files-found: error

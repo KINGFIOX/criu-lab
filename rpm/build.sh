@@ -1,66 +1,62 @@
 #!/bin/bash
-# 打包 criu 与 ckptd 为 openEuler RPM。
-# 用法：bash build.sh [criu|ckptd]
+# 打包 criu 与 ckptd 为 openEuler RPM（本地模式）。
+# 在 openEuler 环境内直接跑 rpmbuild，供 GitHub Actions 容器或手动在 VM 内使用。
+#
+# 用法：bash build.sh [criu|ckptd|all]
 #   不传参 = 两个都打；传 criu / ckptd = 只打对应包。
 #
-# 前置：rpmbuild 与各自 BuildRequires 已装（见两个 spec 的 BuildRequires）。
-# 产物：rpmbuild/RPMS/<arch>/ 与 rpmbuild/SRPMS/
+# 前置：
+#   - 在 openEuler 环境内跑（容器或 VM），已装 rpmbuild/rpmdevtools 与各 spec 的 BuildRequires
+#   - 源码树里有 criu/.git（git archive 依赖）
+# 产物：rpm/rpmbuild/RPMS/<arch>/ 与 rpm/rpmbuild/SRPMS/
 set -euo pipefail
 cd "$(dirname "$0")"
 
-REPO_ROOT=$(cd ../.. && pwd)
+REPO_ROOT=$(cd .. && pwd)
 CRIU_SRC="$REPO_ROOT/criu"
 CKPTD_SRC="$REPO_ROOT/ckptd"
+
 TOPDIR=$(pwd)/rpmbuild
-BUILD="$TOPDIR/BUILD"
-SOURCES="$TOPDIR/SOURCES"
-SRPMS="$TOPDIR/SRPMS"
-RPMS="$TOPDIR/RPMS"
+mkdir -p "$TOPDIR/BUILD" "$TOPDIR/SOURCES" "$TOPDIR/SRPMS" "$TOPDIR/RPMS"
+SOURCES_DIR="$TOPDIR/SOURCES"
 
-mkdir -p "$BUILD" "$SOURCES" "$SRPMS" "$RPMS"
-rpmdev-wipetree "$TOPDIR" 2>/dev/null || true
-
-build_criu() {
-    local version
-    version=$(grep -m1 '^Version:' criu/criu.spec | awk '{print $2}')
-    local srcname="criu-$version"
-    echo "==> 打包 criu $version"
-
-    # 源 tar：排除 .git 与编译产物
-    tar czf "$SOURCES/$srcname.tar.gz" \
-        -C "$CRIU_SRC" \
-        --exclude='.git' \
-        --exclude='criu/criu/criu' \
-        --exclude='*.o' \
-        --exclude='*.d' \
-        --transform "s,^,$srcname/," \
-        .
-
-    rpmbuild --define "_topdir $TOPDIR" -ba criu/criu.spec
-}
-
-build_ckptd() {
-    local version
-    version=$(grep -m1 '^version' "$CKPTD_SRC/pyproject.toml" | sed 's/.*= *"\(.*\)".*/\1/')
-    local srcname="ckptd-$version"
-    echo "==> 打包 ckptd $version"
-
-    tar czf "$SOURCES/$srcname.tar.gz" \
-        -C "$CKPTD_SRC" \
-        --exclude='__pycache__' \
-        --exclude='.pytest_cache' \
-        --transform "s,^,$srcname/," \
-        .
-
-    rpmbuild --define "_topdir $TOPDIR" -ba ckptd/ckptd.spec
+pack_sources() {
+    local what="$1"
+    if [ "$what" = criu ]; then
+        local version
+        version=$(grep -m1 '^Version:' criu/criu.spec | awk '{print $2}')
+        local srcname="criu-$version"
+        echo "==> 打 criu 源 tar ($srcname)"
+        git -C "$CRIU_SRC" archive --format=tar.gz --prefix="$srcname/" \
+            HEAD -o "$SOURCES_DIR/$srcname.tar.gz"
+    else
+        local version
+        version=$(grep -m1 '^version' "$CKPTD_SRC/pyproject.toml" | sed 's/.*= *"\(.*\)".*/\1/')
+        local srcname="ckptd-$version"
+        echo "==> 打 ckptd 源 tar ($srcname)"
+        tar czf "$SOURCES_DIR/$srcname.tar.gz" \
+            -C "$CKPTD_SRC" \
+            --exclude='__pycache__' \
+            --exclude='.pytest_cache' \
+            --transform "s,^,$srcname/," \
+            .
+    fi
 }
 
 case "${1:-all}" in
-    criu)  build_criu ;;
-    ckptd) build_ckptd ;;
+    criu)
+        pack_sources criu
+        rpmbuild --define "_topdir $TOPDIR" -ba criu/criu.spec
+        ;;
+    ckptd)
+        pack_sources ckptd
+        rpmbuild --define "_topdir $TOPDIR" -ba ckptd/ckptd.spec
+        ;;
     all)
-        build_criu
-        build_ckptd
+        pack_sources criu
+        rpmbuild --define "_topdir $TOPDIR" -ba criu/criu.spec
+        pack_sources ckptd
+        rpmbuild --define "_topdir $TOPDIR" -ba ckptd/ckptd.spec
         ;;
     *)
         echo "usage: $0 [criu|ckptd|all]" >&2
@@ -69,4 +65,4 @@ case "${1:-all}" in
 esac
 
 echo "==> 完成。产物："
-find "$RPMS" "$SRPMS" -name '*.rpm' -type f 2>/dev/null
+find "$TOPDIR" -name '*.rpm' -type f 2>/dev/null

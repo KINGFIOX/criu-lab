@@ -17,10 +17,10 @@ checkpoint retention/merge policy, and multi-machine migration.
 %autosetup -n %{name}-%{version}
 
 %build
-%py3_build
+%pyproject_build
 
 %install
-%py3_install
+%pyproject_install
 
 %files
 %{_bindir}/ckptd
