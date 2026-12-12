@@ -1,1 +1,4 @@
 __pycache__/
+workload/mpc/mpc
+workload/tcp-pair/tcp-howto
+workload/pipe-inherit/writer
