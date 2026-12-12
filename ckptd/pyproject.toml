@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ckptd"
+version = "0.1.0"
+description = "Periodic checkpoint framework on top of CRIU"
+requires-python = ">=3.8"
+
+[project.scripts]
+ckptd = "ckptd.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ckptd*"]

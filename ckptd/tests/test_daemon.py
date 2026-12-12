@@ -1,0 +1,102 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ckptd.daemon import PeriodicCheckpointer
+from ckptd.policy import RetentionPolicy
+from ckptd.store import CheckpointStore
+
+
+class FakeTool:
+    def __init__(self):
+        self.calls = []
+
+    def checkpoint(self, action, pid, images_dir, parent=None, extra=()):
+        images_dir.mkdir(parents=True)
+        if parent is not None:
+            os.symlink(os.path.relpath(parent, images_dir), images_dir / "parent")
+        (images_dir / "pages-1.img").write_bytes(b"x")
+        self.calls.append((action, pid, parent.name if parent else None, tuple(extra)))
+
+    def dump_stats(self, images_dir):
+        return {"frozen_time": 1, "pages_written": 1}
+
+    def merge(self, images_dir, output_dir):
+        shutil.copytree(images_dir, output_dir, symlinks=True,
+                        ignore=shutil.ignore_patterns("parent", "ckptd.json"))
+
+
+class FailingTool(FakeTool):
+    def checkpoint(self, action, pid, images_dir, parent=None, extra=()):
+        images_dir.mkdir(parents=True)
+        raise subprocess.CalledProcessError(1, "criu")
+
+
+class FakeReplica:
+    def __init__(self):
+        self.calls = []
+
+    def replace_dir(self, local_dir, remote_dir):
+        self.calls.append(("replace", Path(local_dir).name, remote_dir))
+
+    def run(self, *args, capture=False):
+        self.calls.append(tuple(str(a) for a in args))
+
+
+class DaemonTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = CheckpointStore(Path(self.tmp.name) / "store")
+        self.tool = FakeTool()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def checkpointer(self, keep_last=10, max_chain_depth=10, pid=100, tool=None, replica=None):
+        return PeriodicCheckpointer(store=self.store, tool=tool or self.tool,
+                                    policy=RetentionPolicy(keep_last, max_chain_depth),
+                                    pid=pid, interval=0, sleep=lambda _: None,
+                                    replica=replica, replica_root="/remote/store")
+
+    def test_snapshots_chain_and_leave_task_running(self):
+        checkpointer = self.checkpointer()
+        checkpointer.checkpoint_once()
+        second = checkpointer.checkpoint_once()
+        self.assertEqual(second.parent, 1)
+        self.assertEqual(self.tool.calls[1], ("dump", 100, "000001", ("-R",)))
+
+    def test_deep_chain_is_merged_and_old_checkpoints_pruned(self):
+        checkpointer = self.checkpointer(keep_last=1, max_chain_depth=2)
+        for _ in range(3):
+            latest = checkpointer.checkpoint_once()
+        self.assertEqual(latest.kind, "merged")
+        self.assertEqual([c.seq for c in self.store.checkpoints()], [3])
+        self.assertTrue(self.store.is_restorable(3))
+
+    def test_new_pid_starts_a_new_chain(self):
+        self.checkpointer(pid=100).checkpoint_once()
+        restarted = self.checkpointer(pid=200).checkpoint_once()
+        self.assertIsNone(restarted.parent)
+
+    def test_failed_dump_leaves_nothing_behind(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.checkpointer(tool=FailingTool()).checkpoint_once()
+        self.assertEqual(list(self.store.root.iterdir()), [])
+
+    def test_replica_receives_new_checkpoint_and_drops_pruned(self):
+        replica = FakeReplica()
+        checkpointer = self.checkpointer(keep_last=1, max_chain_depth=1, replica=replica)
+        checkpointer.checkpoint_once()
+        checkpointer.checkpoint_once()
+        self.assertIn(("replace", "000002", "/remote/store/000002"), replica.calls)
+        self.assertIn(("rm", "-rf", "/remote/store/000001"), replica.calls)
+
+    def test_run_stops_when_rounds_are_done(self):
+        self.assertEqual(self.checkpointer().run(rounds=2), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
