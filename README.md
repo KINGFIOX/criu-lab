@@ -7,7 +7,7 @@
 - `criu/`：fork 自 `checkpoint-restore/criu` 的 git submodule，分支 `criu-lab`（= `criu-dev` + `crit-merge`）。
 - `workload/mpc/`：自校验的多进程内存负载（supervisor + N 个 worker，管道、MAP_SHARED 计数页、私有脏页）。
 - `workload/tcp-pair/`：活跃 TCP 连接 C/R 演示（Simple TCP pair）。
-- `workload/live-migration/`：跨机冷迁移脚本。
+- `workload/live-migration/`：两台 Kata Containers 虚拟机之间的 page-server 预拷贝迁移。
 - `ckptd/`：检查点框架（标准库 Python，分 store / policy / daemon / remote / migrate / bench 六层）。
 
 
