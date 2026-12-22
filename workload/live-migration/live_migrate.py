@@ -141,7 +141,7 @@ def stage_build_context(context: Path) -> None:
                                capture_output=True, check=True).stdout
     with tarfile.open(fileobj=io.BytesIO(criu_tree)) as tree:
         tree.extractall(context / "criu", filter="tar")
-    shutil.copy(HERE / "Dockerfile", context / "Dockerfile")
+    shutil.copy(REPO / "scripts" / "Dockerfile", context / "Dockerfile")
     shutil.copy(REPO / "workload" / "mpc" / "mpc.c", context / "mpc.c")
 
 
@@ -191,7 +191,7 @@ def kata_lab(config: Config) -> Iterator[tuple[Config, KataNode, KataNode]]:
             show_kernel(node)
         yield replace(config, dst_addr=config.dst_addr or container_ip(config.dst)), src, dst
     finally:
-        act("清理")
+        act("Cleanup")
         remove_lab(config)
 
 
@@ -266,7 +266,7 @@ def copy_metadata(src: KataNode, dst: KataNode, config: Config) -> str:
     images = f"{config.imgdir}/final"
     files, size = src.run("python3", "-c", COUNT_FILES, images).split()
     src.push_dir(images, dst, "--exclude=./parent")
-    return f"  拷了 {files} 个文件，{size} 字节"
+    return f"  Copied {files} files ({size} bytes)"
 
 
 def restore(dst: KataNode, config: Config) -> int:
@@ -281,14 +281,14 @@ def pages_bytes(node: KataNode, images: str) -> int:
 
 
 def report_pages(src: KataNode, dst: KataNode, config: Config, round_dirs: list[str]) -> None:
-    print(f"{dst.name} 经 socket 收到的页 / {src.name} 本地留下的页:")
+    print(f"{dst.name} pages received over TCP / {src.name} local pages:")
     for round_dir in round_dirs:
         images = f"{config.imgdir}/{round_dir}"
         received = pages_bytes(dst, images)
         left = pages_bytes(src, images)
-        print(f"  {round_dir}: {dst.name} 收到 {received} 字节，{src.name} 本地 {left} 字节")
+        print(f"  {round_dir}: {dst.name} received {received} bytes, {src.name} local {left} bytes")
         if left:
-            raise AssertionError(f"{src.name}:{images} 留下了本地 pages")
+            raise AssertionError(f"{src.name}:{images} unexpected local page images")
 
 
 def verify(before: Status, after: Status, pid: int, restored_pid: int) -> None:
@@ -303,47 +303,47 @@ def verify(before: Status, after: Status, pid: int, restored_pid: int) -> None:
 
 
 def migrate(config: Config, src: KataNode, dst: KataNode) -> None:
-    act(f"幕1: {src.name} 起 mpc")
+    act(f"1. Start mpc on {src.name}")
     pid = start_workload(src, config)
     print(f"mpc pid={pid}")
     show_status(request_status(src, pid, config))
 
-    act(f"幕2: {config.rounds} 轮 pre-dump → {config.dst_addr}:{config.port}（进程不停）")
+    act(f"2. Stream {config.rounds} pre-dumps -> {config.dst_addr}:{config.port} (workload running)")
     parent: str | None = None
     round_dirs: list[str] = []
     for index in range(1, config.rounds + 1):
         round_dir = str(index)
         transfer_round(src, dst, config, pid, "pre-dump", round_dir, parent)
-        print(f"  pre-dump {index} OK，仍在跑: generation {request_status(src, pid, config).generations}")
+        print(f"  pre-dump {index} OK, workload running: generation {request_status(src, pid, config).generations}")
         parent = round_dir
         round_dirs.append(round_dir)
         time.sleep(1)
 
     before = request_status(src, pid, config)
-    act("幕3: final dump → socket（冻结开始）")
+    act("3. Final dump -> socket (downtime starts)")
     frozen = now_ms()
     transfer_round(src, dst, config, pid, "dump", "final", parent)
     dumped = now_ms()
     round_dirs.append("final")
     alive = src.shell(f"kill -0 {pid} && echo alive", check=False).strip() == "alive"
-    print("final dump OK，源进程" + ("仍存在(冻结中)" if alive else "已消失"))
+    print("final dump OK, source process " + ("still present (stopped)" if alive else "gone"))
 
-    act(f"幕4: 只拷非内存镜像 {src.name}:final → {dst.name}:final")
+    act(f"4. Copy metadata only: {src.name}:final -> {dst.name}:final")
     print(copy_metadata(src, dst, config))
     copied = now_ms()
 
-    act(f"幕5: {dst.name} restore（冻结结束）")
+    act(f"5. Restore on {dst.name} (downtime ends)")
     restored_pid = restore(dst, config)
     restored = now_ms()
     src.run("kill", "-9", pid)
-    print(f"restore OK，pid={restored_pid}（应等于 {pid}）")
+    print(f"restore OK, pid={restored_pid} (expected {pid})")
 
-    act("幕6: 验证")
+    act("6. Verify continuity")
     after = request_status(dst, restored_pid, config)
     show_status(after)
     report_pages(src, dst, config, round_dirs)
     downtime = Downtime(dumped - frozen, copied - dumped, restored - copied)
-    print(f"停机: final dump {downtime.dump_ms} ms + 元数据拷贝 {downtime.copy_ms} ms"
+    print(f"Downtime: final dump {downtime.dump_ms} ms + metadata copy {downtime.copy_ms} ms"
           f" + restore {downtime.restore_ms} ms = {downtime.total_ms} ms")
     verify(before, after, pid, restored_pid)
     print("PASS")

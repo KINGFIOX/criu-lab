@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""pipe-inherit: pycriu (RPC) 版 —— 用 CRIU Python 绑定替代 CLI 子进程。
+"""Use pycriu RPC to reconnect a restored writer to a new pipe.
 
-与 run.py 的唯一区别：dump/restore 不再 subprocess 调 criu 二进制，
-而是 import pycriu，走 swrk RPC。inherit fd 通过 opts.inherit_fd 指定，
-fd 本体由 fork+exec 时继承（非 cloexec）传给 criu swrk 进程。
+The RPC names the old pipe and the replacement descriptor. The service
+worker inherits the descriptor across exec, not through the RPC message.
 """
 import os
 import struct
@@ -30,7 +29,6 @@ def read_seq(fd, expect):
 def main():
     os.makedirs(IMG, exist_ok=True)
 
-    # dump 侧：swrk 模式，pid 指向 writer
     read_end, write_end = os.pipe()
     writer = subprocess.Popen(
         ["./writer"],
@@ -49,13 +47,9 @@ def main():
     c = pycriu.criu()
     c.use_binary("/usr/sbin/criu")
     c.opts.pid = writer.pid
-    # swrk 模式下 images 目录必须用 images_dir_fd（真实 fd），不能用字符串路径
-    # —— 字符串路径会被 swrk 子进程按自己的 cwd 解析，且 resolve_images_dir_path
-    # 优先走 images_dir_fd 分支。构造函数已给 images_dir_fd=-1（required 默认），
-    # 这里覆盖成真实的目录 fd。
     images_dir_fd = os.open(IMG, os.O_RDONLY | os.O_DIRECTORY)
     c.opts.images_dir_fd = images_dir_fd
-    c.opts.log_file = "dump.log"   # RPC 模式 log_file 只能是纯文件名，不许带路径
+    c.opts.log_file = "dump.log"
     c.opts.log_level = 4
     c.dump()
     writer.wait()
@@ -64,9 +58,8 @@ def main():
     old_inode = os.fstat(read_end).st_ino
     print(f"old pipe inode = {old_inode}", flush=True)
 
-    # restore 侧：swrk 模式，inherit_fd 指定 fd 3
     new_read, new_write = os.pipe()
-    os.dup2(new_write, 3)  # 固定 fd 3，非 cloexec，exec 时传给 criu swrk
+    os.dup2(new_write, 3)
     if new_write != 3:
         os.close(new_write)
 
@@ -74,7 +67,7 @@ def main():
     r.use_binary("/usr/sbin/criu")
     images_dir_fd = os.open(IMG, os.O_RDONLY | os.O_DIRECTORY)
     r.opts.images_dir_fd = images_dir_fd
-    r.opts.log_file = "restore.log"  # 纯文件名，不带路径
+    r.opts.log_file = "restore.log"
     r.opts.log_level = 4
     r.opts.inherit_fd.add(key=f"pipe:[{old_inode}]", fd=3)
     r.restore()

@@ -1,35 +1,48 @@
-## Kata 环境
+# Prepare Kata Containers for CRIU
 
-### 前提
+Run commands from the repository root. Use an x86-64 Linux test host with KVM, Docker, Git, Python 3.12 or later, and the Kata runtime-rs QEMU shim available to Docker. Nested guests need hardware virtualization exposed to the host running Docker.
 
-- 宿主机有 `/dev/kvm`；Docker 23+（用 `--runtime io.containerd.kata.v2` 直接指名 shim v2，不用改 `daemon.json`、不用重启 dockerd）
-- Kata 4.4.0 静态包解压到 `/opt/kata`，并 `ln -s /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 /usr/local/bin/`
-- 运行一次 `sh kata-kernel.sh`
+```sh
+test -r /dev/kvm && test -w /dev/kvm
+command -v containerd-shim-kata-v2
+docker version
+git submodule update --init --recursive
+```
 
-### 为什么要重编 guest 内核
+## Check the guest kernel first
 
-Kata 自带的 guest 内核（`config-6.18.62-211`）为小体积裁掉了 CRIU 依赖的选项，原样跑 `criu dump` 报 `Can't open 4/task/4/children`，`criu check` 报 `Dirty tracking is OFF`、`UFFD is not supported`。`kata-kernel.sh` 以 Kata 的 config 为底，只打开下面这些，再把 `/etc/kata-containers/runtime-rs/configuration.toml` 的 `kernel` 指向新内核（Kata 先读 `/etc`，`/opt/kata` 下的默认配置和自带内核不动）：
+A working host kernel does not guarantee that the guest supports CRIU. Inspect the configuration shipped with your Kata installation before rebuilding anything.
 
-| 选项 | CRIU 里谁用 |
-|---|---|
-| `CHECKPOINT_RESTORE` | `ns_last_pid` 写指定 pid、`/proc/*/map_files`、`PR_SET_MM` |
-| `PROC_CHILDREN` | `/proc/<pid>/task/<tid>/children` 遍历进程树 |
-| `MEM_SOFT_DIRTY` | `--track-mem` 增量 pre-dump |
-| `KCMP` | 判断两进程是否共享 fd / mm |
-| `UNIX_DIAG` `INET_DIAG` `INET_TCP_DIAG` `INET_UDP_DIAG` `NETLINK_DIAG` | sock_diag 收集 socket 状态 |
-| `USERFAULTFD` | lazy-pages（本实验不用） |
-| `TRANSPARENT_HUGEPAGE` | 和常规发行版内核一致（THP=always），负载里再用 `PR_SET_THP_DISABLE` 关掉 |
+| Kernel option | Why it matters |
+| --- | --- |
+| `CHECKPOINT_RESTORE`, `PROC_CHILDREN` | Process-tree enumeration and restoring specific PIDs |
+| `MEM_SOFT_DIRTY` | Tracking pages written between pre-copy rounds |
+| `KCMP` | Identifying shared kernel resources |
+| `UNIX_DIAG`, `INET_DIAG`, `INET_TCP_DIAG`, `INET_UDP_DIAG`, `NETLINK_DIAG` | Inspecting sockets |
+| `USERFAULTFD` | Demand paging for lazy restore; not required by the pre-copy demos |
+| `TRANSPARENT_HUGEPAGE` | Huge-page support; the migration launcher disables THP for the test workload |
 
-### 容器参数
+**Review [kata-kernel.sh](kata-kernel.sh) before running it.** It installs a kernel and configuration with `sudo` and replaces the system-wide runtime-rs `configuration.toml` override using the shipped QEMU template. Preserve any custom settings first. Existing guests keep their old kernel.
 
-`--init --cap-add ALL --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`
+The script expects the static Kata layout, a matching `config-$VERSION-211`, the runtime-rs QEMU template, `curl`, `tar`, XZ, and Linux kernel build dependencies. The defaults target Linux 6.18.62. Set `KATA` to the installation prefix if needed. Use a separate build directory:
 
-- `--init`：PID 1 换成 docker-init。PID 1 是 `sleep` 时不回收孤儿，restore 失败留下的僵尸会占住原 pid，下次报 `Can't fork for <pid>: File exists`。
-- `systempaths=unconfined`：默认 `/proc/sys` 只读，CRIU 写不了 `ns_last_pid`。
-- 不用 `--privileged`：Kata 下 `--privileged` 会把宿主设备透传进 VM，shim 找不到对应 host path 直接失败。
+```sh
+WORK=$(mktemp -d) sh scripts/kata-kernel.sh
+```
 
-### 两个和 runc 容器不同的地方
+## Start an isolated test
 
-- Kata guest 里解析不了 Docker 内置 DNS（127.0.0.11 靠宿主机 netns 的 iptables 转发），所以 page-server 地址用 IP。
-- `docker cp` 拒绝镜像目录里的 `parent -> ../1` 相对软链，所以改用两端 `tar` 管道，并排除 `parent`（DST 的 page-server 已经建好了它）。
+```sh
+python3 workload/usage-scenarios/run.py rollback
+```
 
+The runner reuses `criu-lab:openeuler` if present. Otherwise it stages the committed CRIU sources, `mpc.c`, and the [Dockerfile](Dockerfile) in a temporary build context. A plain `docker build` from this directory lacks those inputs. A cached image does not pick up source changes automatically.
+
+The examples select `io.containerd.kata.v2` explicitly. They use `--init` to reap children and relax capability, seccomp, AppArmor, and system-path restrictions inside the test environment. Do not use these settings for untrusted workloads. `--privileged` is not required.
+
+## Troubleshooting
+
+- Missing `task/<tid>/children` or disabled dirty tracking: verify the **guest** configuration and recreate the guest after changing it.
+- `Can't fork ... File exists`: check whether a process or zombie already owns the requested PID in the destination namespace.
+- Page-server connection failures: check the guest IP and bridge connectivity. The launcher uses the address reported by Docker rather than relying on guest DNS.
+- The migration examples own the `criu-mig` network and remove containers named by `SRC` and `DST` before and after a run. Reserve those names and run one migration at a time.

@@ -1,14 +1,5 @@
 #!/bin/bash
-# 打包 criu 与 ckptd 为 openEuler RPM（本地模式）。
-# 在 openEuler 环境内直接跑 rpmbuild，供 GitHub Actions 容器或手动在 VM 内使用。
-#
-# 用法：bash build.sh [criu|ckptd|all]
-#   不传参 = 两个都打；传 criu / ckptd = 只打对应包。
-#
-# 前置：
-#   - 在 openEuler 环境内跑（容器或 VM），已装 rpmbuild/rpmdevtools 与各 spec 的 BuildRequires
-#   - 源码树里有 criu/.git（git archive 依赖）
-# 产物：rpm/rpmbuild/RPMS/<arch>/ 与 rpm/rpmbuild/SRPMS/
+# Build openEuler RPMs as a non-root user. See README.md for prerequisites.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -26,14 +17,14 @@ pack_sources() {
         local version
         version=$(grep -m1 '^Version:' criu/criu.spec | awk '{print $2}')
         local srcname="criu-$version"
-        echo "==> 打 criu 源 tar ($srcname)"
+        echo "==> Archiving CRIU sources ($srcname)"
         git -C "$CRIU_SRC" archive --format=tar.gz --prefix="$srcname/" \
             HEAD -o "$SOURCES_DIR/$srcname.tar.gz"
     else
         local version
         version=$(grep -m1 '^version' "$CKPTD_SRC/pyproject.toml" | sed 's/.*= *"\(.*\)".*/\1/')
         local srcname="ckptd-$version"
-        echo "==> 打 ckptd 源 tar ($srcname)"
+        echo "==> Archiving ckptd sources ($srcname)"
         tar czf "$SOURCES_DIR/$srcname.tar.gz" \
             -C "$CKPTD_SRC" \
             --exclude='__pycache__' \
@@ -64,5 +55,5 @@ case "${1:-all}" in
         ;;
 esac
 
-echo "==> 完成。产物："
+echo "==> Built packages:"
 find "$TOPDIR" -name '*.rpm' -type f 2>/dev/null

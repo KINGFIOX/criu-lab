@@ -1,0 +1,53 @@
+# ckptd: periodic process checkpoints
+
+Run these commands from `ckptd/` with Python 3.8 or later. The unit tests use the standard library. Checkpoint operations need a [built CRIU tree](../README.md#build-and-test), a kernel that supports checkpoint/restore, and the Python dependencies for `crit` available to the interpreter running `ckptd`.
+
+```sh
+python3 -m ckptd --help
+python3 -m unittest discover -s tests -v
+```
+
+## Checkpoint and restore a process tree
+
+Use a dedicated test VM. In one shell, start [mpc](../workload/mpc/) in a new session and record the supervisor PID. The working directory must remain available during restore.
+
+```sh
+make -C ../workload/mpc
+lab=$(mktemp -d)
+setsid --fork sh -c 'echo $$ > "$1/pid"; exec ../workload/mpc/mpc 2 8 12 "$1/status"' sh "$lab" </dev/null >/dev/null 2>&1
+sleep 1
+pid=$(cat "$lab/pid")
+kill -USR1 "$pid"
+sleep 1
+cat "$lab/status"
+```
+
+Take five snapshots without stopping the application permanently. Use a fresh store per run: the parent selection checks the PID, which the kernel can reuse.
+
+```sh
+sudo python3 -m ckptd run --criu-src ../criu --root "$lab/store" --pid "$pid" \
+  --interval 3 --rounds 5 --keep-last 2 --max-depth 3
+sudo python3 -m ckptd list --root "$lab/store"
+```
+
+`--keep-last 2` protects the two newest snapshots **and their dependencies**. With a maximum chain length of three, snapshot 4 becomes standalone. Snapshot 3 still needs 2 and 1. Once 5 and 4 are the retained pair, those older directories can be removed. `restorable=True` checks store metadata and links; it does not test kernel or filesystem compatibility.
+
+After confirming the checkpoints exist, stop the original supervisor. Wait for its PID to disappear before restoring. Do not start another copy of `mpc`.
+
+```sh
+kill -TERM "$pid"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+sudo python3 -m ckptd restore --criu-src ../criu --root "$lab/store"
+```
+
+Use the PID printed by `restore` to request two fresh reports as described in the [workload guide](../workload/mpc/). Check `verdict PASS` and increasing generations, then send `SIGTERM` to the restored supervisor. Remove the private store when it is no longer needed.
+
+## Select, merge, or move a checkpoint
+
+- `restore` picks the newest eligible checkpoint. Add `--seq N` for an exact sequence or `--before TIMESTAMP` for an inclusive ISO 8601 cutoff.
+- `merge --criu-src ../criu --root "$lab/store" --seq N` replaces that checkpoint with a standalone image. It does not rewrite every other checkpoint. The recorded dump statistics exclude merge time.
+- `run --replicate-to HOST --replica-root PATH` mirrors snapshots to a remote store. Use a dedicated destination and configure SSH and rsync first.
+- `migrate` supports `cold`, `precopy`, `lazy`, and `checkpoint`. It expects the `mpc` status protocol and a separately configured remote host. Unlike the Kata examples, it does not provision guests.
+- `bench` starts its own workers and writes CSV results for plain and compressed dumps, pre-dumps, and repeated snapshots. Use `python3 -m ckptd bench --help` for the required binary and output options.
+
+See [daemon.py](ckptd/daemon.py) for the snapshot loop, [policy.py](ckptd/policy.py) for retention, and [store.py](ckptd/store.py) for the on-disk layout.

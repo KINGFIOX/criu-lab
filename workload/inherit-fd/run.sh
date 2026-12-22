@@ -1,12 +1,6 @@
 #!/bin/bash
-# Inheriting FDs on restore：dump 一个持续写日志的进程，restore 时用 --inherit-fd
-# 把它的 stdout 从 /tmp/inherit-old 换成 /tmp/inherit-new。
-#
-# 关键坑：sudo 会关闭 0/1/2 以外的 fd。所以 7> 重定向必须发生在 sudo 之后的
-# shell 内部（sudo sh -c '... 7>new'），不能放在 sudo 外面，否则报
-# "Can't fstat inherit fd 7: Bad file descriptor"。
-#
-# 对应 criu.org HOWTO「Inheriting FDs on restore」的 Regular files 例子。
+# Redirect the restored writer to a new file. Open FD 7 inside the elevated
+# shell because sudo normally closes descriptors above standard error.
 set -u
 CRIU=${CRIU:-/usr/sbin/criu}
 W=/var/tmp/inherit-demo
@@ -26,35 +20,35 @@ done
 EOF
 chmod +x "$W/writer.sh"
 
-echo "===== 幕1: 起进程，stdout -> $OLD ====="
+echo "===== 1. Start writer: stdout -> $OLD ====="
 setsid --fork sh -c "cd / && exec $W/writer.sh" </dev/null >"$OLD" 2>&1 &
 sleep 3
 PID=$(pgrep -o -f "$W/writer.sh")
 echo "writer PID=$PID"
 
 echo ""
-echo "===== 幕2: dump ====="
+echo "===== 2. dump ====="
 sudo "$CRIU" dump -t "$PID" -D "$W/img" -o "$W/dump.log" -v4 && echo ">>> dump OK"
-ps -p "$PID" >/dev/null 2>&1 && echo ">>> 进程还在?" || echo ">>> 进程已被 dump 收走"
+ps -p "$PID" >/dev/null 2>&1 && echo ">>> Writer PID still present" || echo ">>> Writer exited after dump"
 L1=$(wc -l <"$OLD"); sleep 2; L2=$(wc -l <"$OLD")
-echo ">>> old 行数 $L1 -> $L2（冻结确认）"
+echo ">>> Old file line count: $L1 -> $L2 (should be unchanged)"
 
 echo ""
-echo "===== 幕3: restore + --inherit-fd 换输出 ====="
+echo "===== 3. Restore with --inherit-fd ====="
 sudo sh -c "$CRIU restore -d -D $W/img -o $W/restore.log -v4 --inherit-fd 'fd[7]:tmp/inherit-old' 7>$NEW" \
   && echo ">>> restore OK"
 sleep 3
 
 echo ""
-echo "===== 幕4: 验证输出切换 ====="
-echo "--- $OLD 内容（应停在 dump 那一刻，共 $L2 行）---"; tail -3 "$OLD"
-echo "--- $NEW 内容（恢复后继续写）---"; cat "$NEW"
+echo "===== 4. Check output redirection ====="
+echo "--- $OLD (should stop at $L2 lines)---"; tail -3 "$OLD"
+echo "--- $NEW (output after restore)---"; cat "$NEW"
 echo ""
 if [ -s "$NEW" ] && [ "$(wc -l <"$OLD")" -eq "$L2" ]; then
-  echo ">>> 判定：old 不再增长、new 有内容 = 输出成功切换到新文件 ✅"
+  echo ">>> PASS: old file stopped growing; new file received output"
 else
-  echo ">>> 判定：异常 ❌"
+  echo ">>> FAIL: unexpected file contents"
 fi
 
 echo ""
-sudo pkill -f "$W/writer.sh" 2>/dev/null; rm -f "$OLD"; sudo rm -f "$NEW"; echo "清理完"
+sudo pkill -f "$W/writer.sh" 2>/dev/null; rm -f "$OLD"; sudo rm -f "$NEW"; echo "Cleanup complete"

@@ -72,8 +72,8 @@ def dump_round(src: KataNode, config: Config, pid: int, action: str,
 
 
 def show_page_stats(label: str, stats: PageStats, parent: str | None) -> None:
-    print(f"  {label}: scanned {stats.scanned}，skipped from parent {stats.skipped_parent}，"
-          f"written {stats.written} 页，parent={parent or '无'}")
+    print(f"  {label}: scanned {stats.scanned}, skipped from parent {stats.skipped_parent}, "
+          f"written {stats.written} pages, parent={parent or 'none'}")
 
 
 def push_round(src: KataNode, dst: KataNode, config: Config, round_dir: str) -> None:
@@ -87,19 +87,19 @@ def verify_chain(src: KataNode, dst: KataNode, config: Config, round_dirs: list[
         images = f"{config.imgdir}/{round_dir}"
         local, copied = lab.pages_bytes(src, images), lab.pages_bytes(dst, images)
         if local != copied:
-            raise AssertionError(f"{round_dir}: {src.name} {local} 字节 vs {dst.name} {copied} 字节")
+            raise AssertionError(f"{round_dir}: {src.name} {local} bytes vs {dst.name} {copied} bytes")
     parents = dst.shell(f"cd {config.imgdir} && for d in */; do "
                         "printf '%s -> %s\\n' \"${d%/}\" \"$(readlink \"$d/parent\")\"; done")
     print("  " + parents.strip().replace("\n", "\n  "))
 
 
 def migrate(config: Config, src: KataNode, dst: KataNode) -> None:
-    act(f"幕1: {src.name} 起 mpc")
+    act(f"1. Start mpc on {src.name}")
     pid = lab.start_workload(src, config)
     print(f"mpc pid={pid}")
     lab.show_status(lab.request_status(src, pid, config))
 
-    act(f"幕2: {config.rounds} 轮 pre-dump 写 {src.name} 本地盘，每轮拷到 {dst.name}（进程不停）")
+    act(f"2. Write {config.rounds} pre-dumps on {src.name} and copy each to {dst.name}")
     parent: str | None = None
     round_dirs: list[str] = []
     precopy_start = now_ms()
@@ -109,39 +109,39 @@ def migrate(config: Config, src: KataNode, dst: KataNode) -> None:
         push_round(src, dst, config, round_dir)
         generations = lab.request_status(src, pid, config).generations
         show_page_stats(f"pre-dump {index}", stats, parent)
-        print(f"    已拷到 {dst.name}，仍在跑 generation {generations}")
+        print(f"    Copied to {dst.name}, workload running: generation {generations}")
         parent = round_dir
         round_dirs.append(round_dir)
         time.sleep(1)
     precopy_ms = now_ms() - precopy_start
 
     before = lab.request_status(src, pid, config)
-    act("幕3: final dump（冻结开始）")
+    act("3. Final dump (downtime starts)")
     frozen = now_ms()
     final_stats = dump_round(src, config, pid, "dump", "final", parent)
     dumped = now_ms()
     round_dirs.append("final")
     alive = src.shell(f"kill -0 {pid} && echo alive", check=False).strip() == "alive"
     show_page_stats("final dump", final_stats, parent)
-    print("  源进程" + ("仍存在(冻结中)" if alive else "已消失"))
+    print("  source process " + ("still present (stopped)" if alive else "gone"))
 
-    act(f"幕4: 只拷 final 目录 {src.name} → {dst.name}")
+    act(f"4. Copy only the final directory: {src.name} -> {dst.name}")
     push_round(src, dst, config, "final")
     copied = now_ms()
     verify_chain(src, dst, config, round_dirs)
 
-    act(f"幕5: {dst.name} restore（冻结结束）")
+    act(f"5. Restore on {dst.name} (downtime ends)")
     restored_pid = lab.restore(dst, config)
     restored = now_ms()
     src.run("kill", "-9", pid)
-    print(f"restore OK，pid={restored_pid}（应等于 {pid}）")
+    print(f"restore OK, pid={restored_pid} (expected {pid})")
 
-    act("幕6: 验证")
+    act("6. Verify continuity")
     after = lab.request_status(dst, restored_pid, config)
     lab.show_status(after)
     downtime = Downtime(dumped - frozen, copied - dumped, restored - copied)
-    print(f"预拷贝 {precopy_ms} ms（进程在跑）")
-    print(f"停机: final dump {downtime.dump_ms} ms + 拷 final 目录 {downtime.copy_ms} ms"
+    print(f"Pre-copy: {precopy_ms} ms (workload running)")
+    print(f"Downtime: final dump {downtime.dump_ms} ms + final directory copy {downtime.copy_ms} ms"
           f" + restore {downtime.restore_ms} ms = {downtime.total_ms} ms")
     lab.verify(before, after, pid, restored_pid)
     print("PASS")

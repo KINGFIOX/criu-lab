@@ -1,55 +1,59 @@
 # criu-lab
 
-基于 CRIU 的周期性检查点与多机迁移框架，以及上游贡献 `crit merge`。
+Checkpoint a running Linux process, restore it, and check what survived. This repository pairs small, observable workloads with `ckptd`, a Python tool for periodic checkpoints, retention, and migration. The Kata Containers examples run CRIU **inside** each guest. They move process state, not a virtual machine snapshot.
 
-## 组成
+## Start with a pipe
 
-- `criu/`：fork 自 `checkpoint-restore/criu` 的 git submodule，分支 `criu-lab`（= `criu-dev` + `crit-merge`）。
-- `workload/mpc/`：自校验的多进程内存负载（supervisor + N 个 worker，管道、MAP_SHARED 计数页、私有脏页）。
-- `workload/tcp-pair/`：活跃 TCP 连接 C/R 演示（Simple TCP pair）。
-- `workload/live-migration/`：两台 Kata Containers 虚拟机之间的 page-server 预拷贝迁移。
-- [workload/usage-scenarios/](workload/usage-scenarios/)：Kata 中的故障回滚、预热克隆、跨重启恢复、卡死复现和升级演练。
-- `ckptd/`：检查点框架（标准库 Python，分 store / policy / daemon / remote / migrate / bench 六层）。
+From the repository root on Linux, run this example with a C compiler. It needs neither root privileges nor a CRIU build.
 
-
-## 构建与测试
-
-```bash
-# 编译上游 criu
-cd criu && sudo contrib/dependencies/apt-packages.sh && make -j12
-
-# 编译负载
-cd ../workload/mpc && make
-
-# 单次 C/R 冒烟
-setsid --fork ./mpc 4 64 50 /var/tmp/mpc.status </dev/null >/dev/null 2>&1
-P=$(pgrep -o -x mpc)
-sudo ../../../criu/criu/criu dump -t "$P" -D /var/tmp/mpc-img -o dump.log -v4
-sudo ../../../criu/criu/criu restore -D /var/tmp/mpc-img -d -o restore.log -v4
-kill -USR1 "$P"; sleep 1; cat /var/tmp/mpc.status   # verdict PASS
-
-# 周期性检查点（含合并）
-cd ../../../ckptd
-sudo python3 -m ckptd run --criu-src ../criu --root /var/tmp/ckptd-store --pid "$P" \
-  --interval 3 --keep-last 2 --max-depth 3 --rounds 6
-sudo python3 -m ckptd list --root /var/tmp/ckptd-store
-kill -TERM "$P"
-sudo python3 -m ckptd restore --criu-src ../criu --root /var/tmp/ckptd-store
+```sh
+cc -O2 -Wall -Wextra workload/fd-passing/fdpass.c -o workload/fd-passing/fdpass
+./workload/fd-passing/fdpass
 ```
 
-## crit merge
+The parent sends a pipe descriptor over a UNIX socket. The child writes `hello` through the descriptor it receives. Look for `hello` in the parent's output, not a particular descriptor number.
 
-```bash
-# 单元测试
-cd criu/test/others/crit
-PYTHONPATH=../../../lib:../../../crit /usr/bin/python3 crit_merge_tests.py   # PASS: crit merge
+## Choose an experiment
 
-# 端到端（3 次快照 → 合并 → 删链 → 恢复）
-cd ../mem-snap && sudo ./run-snap-merge.sh                                  # Test PASSED
+| Question | Example | What to check |
+| --- | --- | --- |
+| Can a process pass an open file to another process? | [Descriptor passing](workload/fd-passing/) | The parent reads the child's message. |
+| Can a restored process write to a different file? | [Regular file replacement](workload/inherit-fd/) | Only the new log grows. |
+| Can a writer resume with a new reader? | [Pipe replacement via pycriu](workload/pipe-inherit/) | The sequence continues without a gap. |
+| Does an established connection survive? | [TCP pair](workload/tcp-pair/) | Traffic resumes after a single accept. |
+| How can a task report its own signal disposition? | [Signal handler inspection](workload/parasite-sigaction/) | The reported handler still runs. |
+| How do we detect a bad restore? | [Multiprocess checker](workload/mpc/) | Worker reports agree and generations advance. |
+| What can a checkpoint do besides migration? | [Five Kata scenarios](workload/usage-scenarios/) | Roll back, clone, rebuild, reproduce a hang, or test a library change. |
+| What changes when pages travel over TCP? | [Page server](workload/live-migration/) vs. [directory copies](workload/iterative-migration/) | Compare where pages land and what moves during downtime. |
+
+## Build and test
+
+Use a disposable Linux environment for privileged examples. Checkpoints can include application data and credentials. Keep image directories private and restore only trusted images. A process checkpoint does not undo writes to external storage or messages already delivered to clients.
+
+The [Kata setup guide](scripts/) covers KVM, Docker, guest kernels, and the shared openEuler image. For host-side CRIU experiments, initialize the pinned submodule and install its build dependencies. On Debian-based systems, review the dependency script before running it:
+
+```sh
+git submodule update --init --recursive
+(cd criu && sudo ./contrib/dependencies/apt-packages.sh && make -j"$(nproc)")
+sudo ./criu/criu/criu check
+make -C workload/mpc
 ```
 
-## 测试
+Building the submodule does not install a system-wide `criu`. Each example specifies which binary or binding it uses. Commands in this README start at the repository root; each example README states its working directory.
 
-```bash
-cd ckptd && python3 -m unittest discover -s tests -v   # Ran 19 tests ... OK
+### Periodic checkpoints
+
+[ckptd](ckptd/) keeps recent checkpoints and the ancestors they still need. It uses `crit merge` from the pinned tree to make a checkpoint independent of its memory-image parents. Its unit tests do not need a running VM:
+
+```sh
+(cd ckptd && python3 -m unittest discover -s tests -v)
 ```
+
+To exercise the merge implementation after building the submodule:
+
+```sh
+(cd criu && PYTHONPATH=lib:crit python3 test/others/crit/crit_merge_tests.py)
+(cd criu/test/others/mem-snap && sudo ./run-snap-merge.sh)
+```
+
+For openEuler packages, see [Building RPMs](rpm/).

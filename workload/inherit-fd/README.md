@@ -1,34 +1,18 @@
-# Inheriting FDs on restore
+# Redirect a restored writer to a new file
 
-`criu.org` HOWTO「Inheriting FDs on restore」的复现：restore 时用 `--inherit-fd` 把进程的输出文件换成新文件。
-
-- `run.sh`：一键跑完整流程（起进程 → dump → restore 换输出 → 验证）
-
-## 跑法
+Run from `workload/inherit-fd/` in a disposable Linux VM with Bash, `sudo`, `setsid`, `pgrep`, and CRIU. The script uses the system CRIU by default. To select a built checkout:
 
 ```sh
-cd workload/inherit-fd
-sudo bash run.sh          # 需要 root 跑 criu；OLD/NEW 环境变量可覆盖输出路径
+CRIU="$(realpath ../../criu/criu/criu)" bash run.sh
 ```
 
-## 机制
+[run.sh](run.sh) starts a detached shell that writes a numbered line every second. A normal dump removes the writer. The script samples the old log twice to show that it has stopped growing, then restores with `--inherit-fd 'fd[7]:tmp/inherit-old'`.
 
-`--inherit-fd 'fd[N]:<相对路径>'` 告诉 criu「镜像里那个 `<路径>` 文件，用 criu 自己的 fd N 来充当」；shell 的 `N>新文件` 把 criu 的 fd N 打开到新文件。结果：恢复后的进程继续写，但写到新文件。
+The two parts of that option refer to different things:
 
-路径参数是**相对进程 root** 的（demo 里进程 cwd 是 `/`，所以写 `tmp/inherit-old` 不带前导斜杠）。
+- `tmp/inherit-old` identifies the original file relative to the process root. Keep the default `OLD` value: the key in the script is fixed.
+- `7` is open in the **restoring CRIU process**. The elevated shell opens it on the new log after `sudo` has closed extra descriptors. The application still writes to stdout.
 
-## 验证标准
+Look for `PASS` and compare the last old line with the first new line. The script tests file growth, not sequence continuity. For an exact sequence check, use [pipe-inherit](../pipe-inherit/).
 
-restore 后：旧文件停在 dump 那一刻（不再增长）、新文件有恢复后写入的内容 = 输出成功切换。
-
-## 关键坑
-
-**sudo 会关闭 0/1/2 以外的所有 fd**。`sudo criu ... 7>new` 里的 `7>` 绑在 sudo 进程上，sudo 一执行 criu 就关掉 fd 7，报 `Can't fstat inherit fd 7: Bad file descriptor`。
-
-解法：把重定向放进 sudo 之后的 shell 内部：
-
-```bash
-sudo sh -c "criu restore ... --inherit-fd 'fd[7]:tmp/old' 7>/tmp/new"
-```
-
-wiki 原文（2020 年写）的 `sudo criu ... 7> /tmp/new` 在新版 sudo 上已失效。
+The script resets `/var/tmp/inherit-demo`, replaces `/tmp/inherit-old` and `/tmp/inherit-new`, and removes the two logs after displaying them. Use the defaults in an isolated VM, not a shared host. Do not run concurrent copies.

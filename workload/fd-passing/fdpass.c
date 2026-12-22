@@ -6,7 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* 把 fd 经 UNIX socket 传出去（CRIU 的 send_fd 核心） */
+/* Send one open descriptor over a UNIX socket. */
 static int send_fd(int sock, int fd)
 {
 	char dummy = '!';
@@ -30,7 +30,7 @@ static int send_fd(int sock, int fd)
 	return sendmsg(sock, &msg, 0) >= 0 ? 0 : -1;
 }
 
-/* 从 UNIX socket 接收一个 fd（CRIU 的 recv_fd 核心） */
+/* Receive a descriptor in the caller's descriptor table. */
 static int recv_fd(int sock)
 {
 	char dummy;
@@ -68,33 +68,33 @@ int main(void)
 		return 1;
 
 	if (pid == 0) {
-		/* 子进程：收到父进程传来的 pipe 写端 */
+		/* Write through the descriptor received from the parent. */
 		int got = recv_fd(sv[0]);
 		close(sv[0]);
 		close(sv[1]);
 		close(pipefd[0]);
 		if (got < 0)
 			_exit(1);
-		printf("[child] 收到 fd=%d，往里写 \"hello\"\n", got);
+		printf("[child] received fd=%d, writing \"hello\"\n", got);
 		fflush(stdout);
 		write(got, "hello", 5);
 		close(got);
 		_exit(0);
 	}
 
-	/* 父进程：把 pipe 写端传过去，自己留着读端 */
+	/* Send the write end and keep the read end. */
 	close(sv[0]);
-	printf("[parent] 我的 pipe 写端 fd=%d，读端 fd=%d\n", pipefd[1], pipefd[0]);
-	printf("[parent] 经 socket 发送 fd=%d\n", pipefd[1]);
+	printf("[parent] pipe write fd=%d, read fd=%d\n", pipefd[1], pipefd[0]);
+	printf("[parent] sending fd=%d over the socket\n", pipefd[1]);
 	if (send_fd(sv[1], pipefd[1]))
 		return 1;
 	close(pipefd[1]);
 
-	/* 等子进程写完，从自己的读端读到同一份数据 */
+	/* Read the child's message after it exits. */
 	waitpid(pid, NULL, 0);
 	read(pipefd[0], buf, sizeof(buf));
-	printf("[parent] 从 fd=%d 读到: \"%s\"\n", pipefd[0], buf);
-	printf("[parent] 结论：两个进程的 fd 号不同，但指向同一个 pipe 内核对象\n");
+	printf("[parent] read from fd=%d: \"%s\"\n", pipefd[0], buf);
+	printf("[parent] different descriptor numbers refer to the same pipe\n");
 	close(pipefd[0]);
 	return 0;
 }
