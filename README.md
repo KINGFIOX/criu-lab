@@ -8,6 +8,7 @@
 - `workload/mpc/`：自校验的多进程内存负载（supervisor + N 个 worker，管道、MAP_SHARED 计数页、私有脏页）。
 - `workload/tcp-pair/`：活跃 TCP 连接 C/R 演示（Simple TCP pair）。
 - `workload/live-migration/`：两台 Kata Containers 虚拟机之间的 page-server 预拷贝迁移。
+- [workload/usage-scenarios/](workload/usage-scenarios/)：Kata 中的故障回滚、预热克隆、跨重启恢复、卡死复现和升级演练。
 - `ckptd/`：检查点框架（标准库 Python，分 store / policy / daemon / remote / migrate / bench 六层）。
 
 
