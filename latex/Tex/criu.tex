@@ -1,0 +1,479 @@
+\chapter{从执行语义到进程树恢复}\label{ch:criu}
+在深入研究镜像合并与周期管理之前，必须先回答一个更基本的问题：\textbf{在操作系统眼里，一个“正在运行的进程”到底由什么组成？} 只有把这个问题拆解清楚，才能理解为什么检查点工具不能只把内存拷贝出来就完事，以及为什么恢复一棵进程树需要如此复杂的步骤。
+
+\section{转储与恢复原语}
+\subsection{从一次阻塞的管道读取说起}
+假设一个进程正在执行系统调用 \id{read(3, buf, 1)}，试图从编号为 3 的文件描述符里读入 1 个字节。此时，编号 3 指向一条\textbf{管道（pipe）}的读端。在 Linux 中，管道是内核在内存中维护的一块先进先出（FIFO）缓冲区，一端负责写入，另一端负责读取。当前管道缓冲区里没有任何数据，但它的写端仍然处于打开状态（还没有被关闭）。
+
+按照 POSIX 和 Linux 的约定，只要管道的写端还开着，进程对空管道调用 \id{read} 就不会立即返回，而是由内核把它挂起（进入\textbf{阻塞状态}），等待有人往写端写入数据。如果现在把这棵进程树停下来、保存成文件，明天在另一台机器上恢复它，\textbf{恢复后第一件正确的事是什么？}
+
+答案是：\textbf{继续阻塞等待}，直到有人往对应的写端写入字节，它才被唤醒并读到那个字节。如果我们只把进程的堆内存和栈内存复制过去，会出现两种典型错误：
+\begin{itemize}
+\item 如果新环境里没有把文件描述符 3 重新连接到一条管道的读端，\id{read(3, ...)} 会直接返回错误（例如 \id{EBADF}，非法文件描述符）；
+\item 如果只重建了读端，却漏掉了最后一个打开的写端，内核会判定“以后再也不会有数据写进来了”，于是 \id{read} 不再等待，而是立刻返回 0（即文件结束，EOF）。
+\end{itemize}
+这两种结果都彻底改变了程序原本的执行逻辑。由此可见，保存进程必须同时保留它的\textbf{用户态内存}与\textbf{内核态资源关系}。
+
+\subsection{进程执行所需的最小状态}
+可以把一个运行中的进程拆成四个层次来分析：
+
+\textbf{第一层：线程执行现场（CPU 寄存器与信号状态）。} 线程是 CPU 调度的基本单位。要让一条线程从暂停的那一条机器指令继续往下跑，必须恢复它的全部 CPU 寄存器——包括指令指针（x86-64 上是 RIP，指向下一条要执行的指令地址）、栈指针（RSP，指向当前函数调用栈顶）以及保存局部运算结果的通用寄存器。此外，还需要保存线程的信号掩码（当前屏蔽了哪些异步信号）和信号处理函数配置。
+
+\textbf{第二层：虚拟地址空间（页表映射与内存页内容）。} 程序里的代码、全局变量、堆（\id{malloc} 分配）和栈都活在\textbf{虚拟地址}里。操作系统把虚拟地址空间分成若干段连续的\textbf{虚拟内存区域（virtual memory area，VMA）}，每段记录起止地址、读/写/执行权限以及它对应的后备文件（比如可执行文件或共享库 \id{.so}，匿名内存则没有后备文件）。因为程序内部保存着大量指向堆或栈的指针，恢复后同一虚拟地址上必须映射回相同权限的区域，并装入相同的字节内容。
+
+\textbf{第三层：进程树与身份关系。} 一个应用往往不只是一个进程，而是由父进程通过 \id{fork}/\id{clone} 创建出多个子进程构成的\textbf{进程树}。每个进程有自己的进程号（PID）、父进程号（PPID），以及用于终端作业控制的进程组号（PGID）和会话号（SID）。此外，线程之间共享同一地址空间，父子进程之间可能共享内存或文件对象，这些共享拓扑也必须原样重建。
+
+\textbf{第四层：打开的文件描述符与内核对象。} 在 Linux 里，进程手里的\textbf{文件描述符（file descriptor，fd）}只是一个非负整数（如 0、1、2、3），它其实是内核为该进程维护的一张指针数组（fd 表）的下标。如图~\ref{fig:fd-layers} 所示，从整数 fd 到真正的磁盘文件或管道，中间隔着一层\textbf{打开文件描述（open file description）}，里面记录着当前的读写偏移量和打开模式（只读/只写/非阻塞等）。当父进程先打开文件再 \id{fork} 出子进程时，父子两张 fd 表里的表项指向\textbf{同一个}打开文件描述：一方读取推进了偏移量，另一方下次读取就会从新偏移继续。如果恢复时只是让父子进程各自按路径重新 \id{open} 一次同一个文件，内核会创建两个互不相关的打开文件描述，共享偏移的语义就丢了。
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[
+  box/.style={draw=ink!70,rounded corners=2pt,minimum height=6.5mm,inner sep=4pt,font=\footnotesize,align=center},
+  arr/.style={-{Stealth[length=2.2mm]},thick,ink!80}
+]
+  \node[box,fill=softblue,minimum width=28mm] (p1) {父进程 fd 表\\{\ttfamily fd[3]}};
+  \node[box,fill=softblue,minimum width=28mm,below=5mm of p1] (p2) {子进程 fd 表\\{\ttfamily fd[3]}};
+  \node[box,fill=softamber,minimum width=36mm,right=14mm of $(p1)!0.5!(p2)$] (ofd) {打开文件描述\\（读写偏移、打开模式）};
+  \node[box,fill=softgreen,minimum width=34mm,right=14mm of ofd] (obj) {底层内核对象\\（文件 inode / 管道缓冲区）};
+  \draw[arr] (p1.east) -- (ofd.west);
+  \draw[arr] (p2.east) -- (ofd.west);
+  \draw[arr] (ofd.east) -- (obj.west);
+\end{tikzpicture}
+\caption{Linux 文件描述符的三层引用结构：不同进程的 fd 下标可以共享同一个打开文件描述}\label{fig:fd-layers}
+\end{figure}
+
+表~\ref{tab:1} 总结了上述四类状态与 CRIU 磁盘镜像文件的对应关系。
+
+\begin{table}[htbp]\centering\caption{进程可观察状态与镜像的对应关系}\label{tab:1}\small\begin{tabularx}{\linewidth}{@{}lYp{38mm}@{}}\toprule
+观察对象 & 恢复必须满足的条件 & 对应镜像示例 \\
+\midrule
+线程 & 指令指针、栈指针、寄存器与信号现场相符 & core \\
+地址空间 & 虚拟地址范围、权限、后备文件与页内容相符 & mm、pagemap、pages \\
+进程树 & 父子关系、线程归属与资源共享关系相符 & pstree、ids \\
+文件描述符 & fd 编号、打开文件描述共享关系与端点相符 & fdinfo、files、pipes \\
+\bottomrule\end{tabularx}\end{table}
+
+\subsection{两个原语的语义与等价性边界}
+明确了进程状态之后，CRIU 提供的核心能力可以抽象为两个原语：
+\begin{itemize}
+\item \textbf{dump（转储）}：输入根进程的 PID，把整棵进程树的应用代码暂停，采集上述四类状态并写入镜像目录。转储成功后，CRIU 默认会终止原进程树（如果传入 \id{-R} 或 \id{--leave-running}，则放行原进程继续运行）\cite{src}。
+\item \textbf{restore（恢复）}：在目标环境中读取镜像目录，重新创建出整棵进程树、内存映射与内核对象共享关系，并把 CPU 执行权交还给各线程，让它们从当初暂停的那条指令继续运行\cite{src}。
+\end{itemize}
+
+\Needspace{4\baselineskip}\begin{lstlisting}[language={},caption={两个原语的输入和输出},label={lst:1-1}]
+dump(T)           -> I
+restore(I, E)     -> T'
+\end{lstlisting}
+
+怎样才算“恢复正确”？检验标准是恢复出的进程树 $T'$ 能否从保存点继续完成与原进程相同的操作。必须注意边界：磁盘上在保存之后新写入的普通文件、以及网络对端或树外客户端已经收到的应答，都不在进程树内部，因此不会随这两个原语自动回滚。
+
+为了把等价性的范围写清楚，令 $S$ 表示冻结时的应用状态，$E$ 表示恢复时的目标环境，$O$ 表示实验关注的可观察行为集合。本文要求：
+\begin{equation}
+\operatorname{restore}(\operatorname{dump}(S),E)\sim_O S.
+\end{equation}
+这里的等价关系 $\sim_O$ 只约束给定输入下可观察到的行为。例如在阻塞管道实验里，只要没有其他写入者和额外信号干扰，恢复出的读者必须先继续阻塞，并在收到 1 个字节后解除阻塞、读出该字节。它\textbf{不要求}内核内部重新分配的管道编号（inode）、真实物理机上的挂钟时间（wall-clock time）、或者操作系统调度多个线程的绝对先后顺序完全相同。后文在第~\ref{ch:merge}~章会对内存页合并给出更严格的“逐字节相等”证明，而在整机恢复层面则检验选定的应用行为。
+
+\section{检查点的应用场景}
+CRIU 在实际系统中有多种用途，例如缓存冗长的初始化结果、跨内核维护迁移服务、离线复现阻塞故障以及升级前的兼容性预演等\cite{usage}。这些应用底层调用的都是同一对 \id{dump} 与 \id{restore}，它们的本质区别只在于三个操作选择：
+\begin{enumerate}
+\item \textbf{何时保存}：是在初始化刚结束时、某次业务请求之后，还是在系统调用阻塞的中途？
+\item \textbf{保存后原进程怎么处理}：是终止原进程，还是带 \id{--leave-running} 让它继续服务？
+\item \textbf{在哪里恢复}：是在同一台内核里，还是把镜像拷到另一台全新的内核里？
+\end{enumerate}
+
+为了把这三个因素拆开看清，下面用同一个极简计数服务连续做五个实验，只改变控制脚本的操作顺序。实验环境使用 \textbf{Kata Containers}：与普通容器共享宿主机内核不同，Kata 会为每个容器启动一台独立的轻量级虚拟机（运行独立的 guest 内核）。每个 guest 启动时都会生成一个全局唯一的标识 \id{/proc/sys/kernel/random/boot_id}；只要两台 guest 的 \id{boot_id} 不同，就说明它们运行在两个互不共享内核内存与进程号空间的独立操作系统实例上。
+
+\subsection{实验对象与控制接口}
+宿主机运行控制脚本 \id{run.py}，负责创建和销毁 Kata 虚拟机、向服务发请求并调用 CRIU。虚拟机内只运行一个待保存的应用进程 \id{worker.py}。服务启动后，先在内存中构造一张包含 10 万项的平方表，取出 $10^2 = 100$ 作为初始计数值，生成一段随机启动标记 \id{token}，然后写出第一条应答：
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={服务端初始化和首次应答（worker.py）}]
+def reply():
+    Path('pending').write_text(f'{os.getpid()} {token} {value}\n')
+    Path('pending').replace('reply')
+
+
+token = os.urandom(8).hex()
+table = [i * i for i in range(100000)]
+value = table[10]
+if Path('math.so').exists():
+    library = ctypes.CDLL('./math.so')
+    library.sqrt.restype = ctypes.c_double
+reply()
+\end{lstlisting}
+\end{minipage}\par
+
+这里用“先写临时文件 \id{pending} 再原子改名为 \id{reply}”的方式，防止控制端读到写了一半的文件。初始化完成后，服务端进入主循环，不断检查目录里是否出现 \id{request} 文件：收到 \id{get} 就返回当前计数值，收到 \id{add} 就把计数值加 1 后返回。控制端每读完一条应答就会把 \id{reply} 删掉，发下一条命令前也会清掉旧应答，以此保证恢复后的每一次响应都确实来自恢复出来的进程。
+
+为什么还要特意生成一个随机字符串 \id{token}？因为如果只看到计数值 100，我们无法区分“进程是从检查点恢复出来的”还是“有人偷偷把 \id{worker.py} 重新启动了一遍”。如果重新启动，\id{os.urandom(8)} 一定会算出一个全新的 \id{token}。因此，控制端在首次启动 \id{start(vm)} 时记下 \id{(pid, token)}，后续每次 \id{check} 都同时核对 PID、\id{token} 和计数值三项。下面的控制端辅助函数展示了应答校验与 CRIU 调用封装，其中 \id{vm.run} 在指定虚拟机内执行命令，\id{IMG} 为 guest 内的检查点镜像目录。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={控制端的应答检查、退出等待、转储与恢复接口}]
+def check(vm, pid, token, command, expected):
+    actual = request(vm, command)
+    if actual != (pid, token, expected):
+        raise RuntimeError(actual)
+
+
+def gone(vm, pid):
+    vm.run('timeout', 5, 'sh', '-c', f'while test -d /proc/{pid}; do sleep .02; done')
+
+
+def dump(vm, pid, *options):
+    vm.run('timeout', 20, 'criu', 'dump', '-D', IMG, '-t', pid, *options)
+    if '--leave-running' not in options:
+        gone(vm, pid)
+
+
+def restore(vm):
+    vm.run('timeout', 20, 'criu', 'restore', '-D', IMG, '-d')
+\end{lstlisting}
+\end{minipage}\par
+
+在 Linux 中，每个存活的进程都在虚拟文件系统 \id{/proc} 下有一个以自己 PID 命名的目录。\id{gone} 函数轮询 \id{/proc/<pid>}，直到原进程彻底退出并释放 PID。默认 \id{criu dump} 会终止原进程，所以 \id{dump} 返回前会确认原 PID 已释放；传入 \id{--leave-running} 时原进程继续存活，则跳过等待。恢复时的 \id{-d}（detach）参数让 CRIU 在把应用拉起来后立即返回命令行，控制脚本才能继续往后发请求。
+
+\subsection{回滚：把内存状态退回到加法之前}
+场景一：在一项会修改内存的操作之前先留一个恢复点，事后把进程退回到操作之前。脚本在计数值为 100 时带 \id{--leave-running} 保存检查点，接着让原进程执行一次 \id{add} 并确认它已经返回 101，然后用 \id{SIGKILL} 强杀原进程、等原 PID 释放后执行恢复。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={在同一虚拟机中回滚已经完成的加法}]
+def rollback(vm):
+    pid, token = start(vm)
+    dump(vm, pid, '--leave-running')
+    check(vm, pid, token, 'add', 101)
+    vm.run('kill', '-KILL', pid)
+    gone(vm, pid)
+    restore(vm)
+    check(vm, pid, token, 'get', 100)
+    check(vm, pid, token, 'add', 101)
+\end{lstlisting}
+\end{minipage}\par
+
+实测中，两次 \id{add} 都返回了 101：第一次由原进程执行，第二次由恢复出来的进程执行。恢复后的 \id{get} 返回 100，同时 PID 和 \id{token} 与启动时完全一致，说明内存确实退回到了第一次加法之前。但请注意：控制端在检查点之外，它先前收到的那个 101 并不会跟着撤销。如果这台服务负责发放订单号，光靠进程回滚就会发出重复订单号，业务层必须额外做持久化或请求去重。
+
+\subsection{克隆：一次初始化，恢复出两个独立实例}
+场景二：如果服务启动时要做耗时很长的初始化（例如加载大表或编译缓存），可以在初始化刚结束时保存一份镜像，再把同一份镜像分别恢复到两台虚拟机 \id{vm} 和 \id{other} 中。与回滚不同，这里保存时不加 \id{--leave-running}，原进程退出，两台机器上的实例都是由同一份镜像恢复产生的。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={把同一检查点分别恢复到两个独立内核中}]
+def clone(vm):
+    pid, token = start(vm)
+    dump(vm, pid)
+    with guest() as other:
+        if boot_id(vm) == boot_id(other):
+            raise RuntimeError('shared kernel')
+        vm.push_dir(IMG, other)
+        restore(vm)
+        restore(other)
+        check(vm, pid, token, 'add', 101)
+        check(other, pid, token, 'get', 100)
+        check(vm, pid, token, 'add', 102)
+        check(other, pid, token, 'add', 101)
+\end{lstlisting}
+\end{minipage}\par
+
+脚本先检查两台 guest 的 \id{boot_id} 确实不同，再通过 \id{push_dir} 把静态镜像目录复制过去。恢复后，两个实例各自拥有相同的 PID 和 \id{token}；给第一台加 1 变成 101 时，第二台读出来的仍然是 100；再各加一次，结果分别是 102 和 101。这组交错请求证明两个实例从完全相同的初值出发，此后的内存修改互不干扰。在实际业务中，如果 \id{token} 用作区分节点的唯一 ID，克隆后就需要重新分配。本实验只验证功能隔离，未测量启动加速比。
+
+\subsection{跨内核恢复：先销毁源虚拟机，再启动目标虚拟机}
+场景三：机器需要升级内核或重启维护时，旧内核在目标环境就绪之前就已经销毁了。这个实验先在源虚拟机 \id{src} 里把计数加到 101，转储镜像并用 \id{tar} 打包成字节串暂存在宿主机内存变量 \id{archive} 中。注意代码里两个 \id{with guest()} 语句块是并列而不是嵌套的：离开第一个 \id{with} 块时，源虚拟机已经被彻底销毁，随后才启动全新的目标虚拟机 \id{dst}。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={以宿主内存中的归档跨越源虚拟机的销毁与目标虚拟机的创建}]
+def reboot():
+    with guest() as src:
+        before = boot_id(src)
+        pid, token = start(src)
+        check(src, pid, token, 'add', 101)
+        dump(src, pid)
+        archive = subprocess.check_output(['docker', 'exec', src.name, 'tar', '-C', IMG, '-cf', '-', '.'])
+    print('source removed, checkpoint bytes:', len(archive), flush=True)
+    with guest() as dst:
+        if boot_id(dst) == before:
+            raise RuntimeError('guest did not change')
+        subprocess.run(['docker', 'exec', '-i', dst.name, 'tar', '-C', IMG, '-xf', '-'],
+                       input=archive, check=True)
+        restore(dst)
+        check(dst, pid, token, 'get', 101)
+        check(dst, pid, token, 'add', 102)
+\end{lstlisting}
+\end{minipage}\par
+
+目标虚拟机解包并恢复后，第一次 \id{get} 返回的是 101（而不是刚启动时的 100），随后的 \id{add} 返回 102，且 \id{token} 不变。这说明进程状态成功跨越了旧内核的销毁与新内核的启动。这里替换的是 guest 内核，宿主机并未重启；如果连宿主机也要重启，\id{archive} 就必须先落到持久化磁盘上。
+
+\subsection{故障复现：在系统调用阻塞的中途保存与恢复}
+前面三个实验都是在请求处理完、进程回到空闲等待循环时保存的。场景四回到本章开头的问题：如果进程正卡在一次阻塞的系统调用里，保存并恢复后还能原样卡住吗？当 \id{worker.py} 收到 \id{hang} 命令时，它创建一条空管道，把读端和写端的 fd 编号写进 \id{fds} 文件，接着在写端依然打开的情况下直接调用 \id{os.read(reader, 1)}，让自己阻塞在内核的 \id{read} 系统调用里：
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={服务端处理 hang 请求时的阻塞点（worker.py）}]
+reader, writer = os.pipe()
+Path('fds').write_text(f'{reader} {writer}')
+os.read(reader, 1)
+os.close(reader)
+os.close(writer)
+\end{lstlisting}
+\end{minipage}\par
+
+因为 \id{worker.py} 卡死在 \id{os.read} 里不会回写 \id{reply}，控制端不能用会等待应答的 \id{request()}，而是直接写 \id{request} 文件，等 \id{fds} 文件出现后，在转储前和恢复后各调用一次 \id{blocked()} 检查阻塞现场，最后由控制端往恢复后进程的写端文件描述符 \id{/proc/<pid>/fd/<writer>} 塞入一个字节 \id{x}，观察服务是否立刻苏醒并补发应答。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={在阻塞点保存，恢复后由控制端向原写端送入一个字节}]
+def hang(vm):
+    pid, token = start(vm)
+    vm.shell(f'cd {ROOT} && echo hang >next && mv next request')
+    vm.run('timeout', 5, 'sh', '-c', f'until test -s {ROOT}/fds; do sleep .02; done')
+    reader, writer = map(int, vm.run('cat', ROOT + '/fds').split())
+    blocked(vm, pid, reader, writer)
+    dump(vm, pid)
+    restore(vm)
+    blocked(vm, pid, reader, writer)
+    vm.shell(f'printf x > /proc/{pid}/fd/{writer}')
+    check(vm, pid, token, None, 100)
+    check(vm, pid, token, 'add', 101)
+\end{lstlisting}
+\end{minipage}\par
+
+在 x86-64 的 guest 内核上，\id{blocked()} 读取 \id{/proc/<pid>/syscall}，确认进程正停在系统调用 0（即 \id{read}）、第一个参数是读端编号 3、第三个参数是长度 1，并检查 \id{/proc/<pid>/fd/3} 和 \id{/proc/<pid>/fd/4} 的符号链接是否指向同一条管道。转储前后的真实观测日志如下：
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,language={},caption={转储前与恢复后的管道观测（实测日志）}]
+pid=1002 read(3, ..., 1) blocked on pipe:[1171], writer=4
+pid=1002 read(3, ..., 1) blocked on pipe:[1649], writer=4
+\end{lstlisting}
+\end{minipage}\par
+
+这两行日志非常直观：内核为恢复出的管道分配了新的内部编号（从 \id{pipe:[1171]} 变成了 \id{pipe:[1649]}），但 fd 3 和 fd 4 依然成对连在同一条管道上，且进程恢复后继续阻塞在 \id{read(3, ..., 1)}。当控制端往 fd 4 写入一个字节 \id{x} 后，\id{check(..., None, 100)} 不发新命令就直接收到了先前被卡住的 \id{hang} 请求的迟到应答 100，紧接着的 \id{add} 返回 101，证明进程顺畅回到了主循环。
+
+\subsection{升级预演：验证镜像对外部共享库的依赖}
+场景五用来说明一个重要限制：\textbf{CRIU 镜像并不会把进程映射的每一个磁盘文件都打包进镜像里}。如果程序动态加载了某个共享库（\id{.so}），镜像里只记录它的路径、长度和映射位置，恢复时依然依赖目标机器文件系统上的那个文件。
+
+本实验把系统数学库复制到工作目录并命名为 \id{math.so}，\id{worker.py} 启动时会自动加载它。原机带 \id{--leave-running} 保存镜像后，在一台新试验机 \id{trial} 上做正反两次对照：第一次故意往试验机的 \id{math.so} 末尾追加 1 个字节再尝试恢复；第二次换回原样文件再尝试恢复，并调用库里的 \id{sqrt} 函数求 $\sqrt{100}$。
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[lineskip=-1pt,style=pseudopy,basicstyle=\footnotesize\ttfamily,breaklines=true,caption={在试验机上执行与文件大小有关的负例和对照实验}]
+def upgrade(vm):
+    lib = ROOT + '/math.so'
+    vm.run('cp', '/lib64/libm.so.6', lib)
+    pid, token = start(vm)
+    dump(vm, pid, '--leave-running')
+    with guest() as trial:
+        vm.push_dir(IMG, trial)
+        trial.shell(f'cp /lib64/libm.so.6 {lib} && printf x >> {lib}')
+        try:
+            restore(trial)
+        except RuntimeError as error:
+            print('expected rejection:', *(line for line in str(error).splitlines() if 'math.so' in line))
+            if 'math.so' not in str(error) or 'size' not in str(error).lower():
+                raise
+        else:
+            raise RuntimeError('modified library accepted')
+        trial.run('cp', '/lib64/libm.so.6', lib)
+        restore(trial)
+        check(trial, pid, token, 'sqrt', 10)
+        check(vm, pid, token, 'get', 100)
+\end{lstlisting}
+\end{minipage}\par
+
+第一次恢复被 CRIU 明确拒绝，日志报告 \id{math.so} 实际大小为 899457 字节，而镜像记录的预期大小是 899456 字节。只有报错同时提到 \id{math.so} 和大小不匹配，测试才算符合预期。换回原文件后第二次恢复成功，试验机调用 \id{sqrt(100)} 返回 10，原机也继续正常服务返回 100。这个对照提醒我们：镜像脱离历史检查点目录之后，依然依赖目标文件系统上的外部文件；并且“文件长度相同”只是最低限度的校验，并不自动保证二进制接口兼容。
+
+上述五个场景均已在独立 Kata guest 环境中实测通过。
+
+\section{进程树冻结与状态采集}
+看完了外部现象，接下来打开 CRIU 内部，看看 \id{criu dump} 究竟是怎样把一棵活生生的进程树“定格”并采集下来的。为了表述清晰，我们把执行 \id{criu dump} 的控制进程称为 \textbf{dumper}，把被保存的目标进程称为 \textbf{dumpee}。它们是两个相互隔离的进程，各自拥有独立的虚拟地址空间和文件描述符表。
+
+\subsection{为什么必须先整树冻结？}
+假设一个父进程和子进程共享一条管道。如果 dumper 不先暂停它们，而是先读父进程的 fd 表，就在这一瞬间父进程又 \id{fork} 了一个新子进程、顺手关掉了管道写端，dumper 再去读子进程——那么采出来的两份信息虽然各自在某一时刻都是真的，拼在一起却互相矛盾，根本不对应同一个时间点。
+
+因此，CRIU 的第一步是把整棵进程树里的所有进程和线程全部停在内核边界上。Linux 提供的 \id{ptrace} 系统调用允许调试器（这里就是 dumper）接管目标进程。CRIU 的进程树捕获逻辑使用 \id{PTRACE_SEIZE} 和 \id{PTRACE_INTERRUPT} 捕获并中断目标线程，让它们停下来但\textbf{不向它们的信号队列注入 \id{SIGSTOP}}——这样目标进程自身察觉不到“被发了暂停信号”。由于在扫描子进程列表的过程中，尚未被停住的进程可能又创建了新的子进程或线程，CRIU 会循环重扫直到整棵树不再出现新任务；如果超过重试上限仍不能收敛，则直接报错退出\cite{src}。
+
+\Needspace{9\baselineskip}\begin{lstlisting}[style=pseudopy,caption={整树转储的成功路径（伪代码）},label={lst:3-1}]
+def dump_tree(root):
+    tree = collect_and_stop_until_stable(root)
+    identify_shared_objects(tree)
+    for task in tree.live_processes():
+        dump_one(task)
+    save_zombies_tree_and_shared_state(tree)
+    apply_success_state(tree)
+\end{lstlisting}
+
+代码块~\ref{lst:3-1} 概括了 \id{cr_dump_tasks()} 成功路径的主线。需要说明两点：第一，冻结只停住这棵进程树内部的线程，网络对端或树外正在写磁盘的其他进程并不会跟着停下；第二，识别共享对象时会给每个内核对象分配逻辑 ID，恢复端正是靠这些 ID 区分“两个 fd 指向同一个打开文件描述”还是“两个碰巧路径相同但各自独立打开的文件”。
+
+\subsection{为什么不能只从进程外部读取状态？}
+树冻住之后，dumper 逐个采集进程。Linux 的 \id{/proc/<pid>/} 目录和 \id{ptrace} 已经能从外部拿到不少信息：
+\begin{itemize}
+\item 读 \id{/proc/<pid>/maps} 和 \id{smaps}，可以拿到目标进程的虚拟内存区域列表（起止地址、权限、后备文件）；
+\item 读 \id{/proc/<pid>/fd/} 和 \id{fdinfo/}，可以拿到打开的 fd 编号和标志；
+\item 用 \id{ptrace}，可以读出每个线程停下时的 CPU 寄存器快照以及“已发出但尚未处理”的待决信号（pending signals）。
+\end{itemize}
+
+\Needspace{12\baselineskip}\begin{lstlisting}[style=pseudopy,caption={单进程的外部与内部采集（伪代码）},label={lst:3-2}]
+def dump_one(t):
+    maps = read_maps_and_smaps(t.pid)
+    fds = enumerate_fd_and_fdinfo(t.pid)
+    pending = peek_pending_signals(t)
+    ctl = parasite_infect_seized(t, maps)
+    misc = read_misc_inside(ctl)
+    drain_fds_and_dump_pages(ctl, fds, maps)
+    save_actions_threads_and_core(ctl, t, pending)
+    stop_daemon_and_cure(ctl)
+    save_mm_and_fs(t, maps, misc)
+\end{lstlisting}
+
+注意代码块~\ref{lst:3-2} 的顺序：dumper 必须\textbf{先}从外部把原始 VMA 记下来，\textbf{再}往目标进程里注入临时代码，否则后来为采集而临时映射的内存区就会被误当成应用自己的内存写进镜像\cite{src}。
+
+那么，\textbf{既然有了 \id{/proc} 和 \id{ptrace}，为什么还要费劲进入目标进程（dumpee）内部执行代码？}
+
+根本原因是\textbf{操作系统系统调用的权限与视角隔离}。举一个最典型的例子：信号状态分为两部分，“待决信号”回答的是“有哪些信号正在队列里等处理”（可以从外部查到），而“信号处置（signal disposition）”回答的是“当某信号送达时，应该跳转到用户态哪个处理函数地址”。Linux 中查询信号处置的系统调用 \id{rt_sigaction} \textbf{没有目标 PID 参数}——它永远只查询调用者自己的处置表。如果 dumper 直接调用 \id{rt_sigaction}，查到的只是 dumper 自己的处理函数，而不是 dumpee 的。类似地，把 dumpee 自己的内存页和打开文件描述符高效地交出来，也需要在 dumpee 的上下文里直接发起系统调用。这就是 CRIU 必须引入 \textbf{parasite} 的原因。
+
+\section{Compel 与远程系统调用}
+\subsection{如何让目标进程临时执行一次系统调用？}
+为了把“往另一个进程注入代码并让它执行”这件事封装干净，CRIU 把这部分机制拆成了一个独立子库 \textbf{Compel}。这里说的“远程（remote）”指的是\textbf{跨进程上下文}，并不经过网络。为了直观理解其原理，本文实现了一个约 200 行的 x86-64 裁剪版注入引擎 \id{mini_compel}（核心实现见附录~\ref{app:mini-compel}），用来操作演示程序自己创建的子进程\cite{lab}。
+
+它的核心思路非常直接：既然目标线程已经被 \id{ptrace} 停住，控制器（dumper）就能读写目标线程的寄存器和代码段内存。要让目标线程替我们执行一次系统调用，控制器按以下四步操作：
+\begin{enumerate}
+\item \textbf{备份现场}：\id{mc_prepare} 保存目标线程原本的全部 CPU 寄存器，并在目标进程的代码段里找一段可执行地址作为临时调用点。
+\item \textbf{写入极简桩指令并设置参数}：\id{mc_syscall} 用 \id{PTRACE_PEEKTEXT} 备份调用点原本的机器码，再用 \id{PTRACE_POKETEXT} 写入两条极短的指令：\id{syscall} 紧跟一条断点指令 \id{int3}。接着，\id{run_stub} 把指令指针 RIP 指向调用点，并按照 x86-64 系统调用约定填好寄存器（RAX 放系统调用号，RDI、RSI、RDX、R10、R8、R9 依次放 6 个参数）。同时临时屏蔽除 \id{SIGTRAP} 之外的信号，防止被挂起的业务信号在劫持期间乱入；并把寄存器 \id{orig_rax} 置为 $-1$，防止内核误以为刚才是在重启某个被打断的旧系统调用\cite{lab}。
+\item \textbf{放行一步并等待断点}：让目标线程继续运行。CPU 执行 \id{syscall} 进入内核完成操作，返回值落在 RAX 里；紧接着执行 \id{int3} 触发 \id{SIGTRAP} 断点，目标线程立刻再次停回 \id{ptrace} 控制下。控制器调用 \id{waitpid} 等待，并核对停止原因确为预期断点。
+\item \textbf{取回返回值并擦除痕迹}：控制器从 RAX 读出系统调用返回值，把调用点原本的机器码写回原处，并恢复临时修改的信号掩码。
+\end{enumerate}
+
+\Needspace{6\baselineskip}\begin{lstlisting}[language={},caption={控制器与受控线程的执行边界},label={lst:4-1}]
+mc_syscall                    target thread
+save text and set call site   -> temporary context
+wait for expected stop        <- system call and trap
+read result, restore text        stopped until next request
+\end{lstlisting}
+
+请注意，单次 \id{mc_syscall} 结束后，应用还没有恢复运行——它的原始寄存器依然保存在控制器里，线程处于可控暂停态，等待下一次采集指令，直到全部采集完成才还原原始寄存器并脱离。
+
+\subsection{跨地址空间的参数与返回值传递}
+光能拿回一个整数返回值（RAX）还不够。回到刚才查询 \id{SIGUSR1} 信号处理函数的例子：\id{rt_sigaction(SIGUSR1, NULL, &old, size)} 会把查到的结构体写到指针 \id{&old} 指向的内存里。如果控制器傻傻地把自己栈上的地址传给目标线程，内核在目标进程执行系统调用时，会用\textbf{目标进程的页表}去翻译那个地址——轻则地址无效报错，重则写坏目标进程的内存，结果根本不会出现在控制器的栈上。
+
+解决跨进程数据交换的标准办法是\textbf{共享内存}。在裁剪版注入引擎（附录~\ref{app:mini-compel}，\id{memfd_exchange}）中：
+\begin{enumerate}
+\item 控制器先通过远程系统调用，让目标进程自己调用 \id{memfd_create} 创建一块匿名内存文件，拿到目标进程里的 fd 编号 $N$；
+\item 控制器在自己这边打开 \id{/proc/<target_pid>/fd/N}，得到指向同一块内存文件的本地 fd，并用 \id{ftruncate} 设定大小；
+\item 双方各自调用 \id{mmap(..., MAP_SHARED, ...)} 把同一块物理内存映射到自己的虚拟地址空间。两边映射出来的虚拟基址可以完全不同，但偏移量相同的字节指向同一块物理内存。
+\end{enumerate}
+
+随后，控制器把一段预先编译好的\textbf{位置无关代码（PIC，即不依赖固定绝对地址的纯机器码）}放进共享区，让目标线程跳过去执行：它在目标进程内部调用 \id{rt_sigaction}，把自己的 PID 和查到的处理函数地址写进共享区，最后执行 \id{int3} 交回控制权。控制器直接从自己本地映射里读出结果即可。
+
+撤出时有一个非常关键的细节：控制器要让目标进程调用 \id{munmap} 解除那块共享内存映射，\textbf{执行 \id{munmap} 的那条 \id{syscall + int3} 桩指令绝对不能放在这块共享内存里}——因为 \id{munmap} 一旦执行成功，共享内存瞬间就从目标页表里消失了，CPU 刚返回准备执行下一条 \id{int3} 指令时就会立刻触发段错误（缺页异常）。所以调用点必须始终留在目标进程自己原有的代码段里\cite{lab}。演示程序 \id{demo.c} 在撤出后还会真的给目标进程发一次 \id{SIGUSR1}，既核对读出的函数地址正确，也验证目标进程原本的信号处理逻辑毫发无损。
+
+\section{目标进程中的命令循环}
+上面的裁剪实验只查了一个信号，用一次断点就退出了。而完整的 CRIU 在转储一个进程时，要查所有 64 个信号处置、要搬运几十上百个文件描述符、还要导出成千上万个内存页。如果每做一小步都由控制器用 \id{ptrace} 改寄存器、放行、等断点，进程间切换的开销会非常大。
+
+因此，完整版 Compel 在目标进程建立共享区之后，会启动一段常驻的 \textbf{parasite 命令循环}（daemon 模式）：此时目标应用原本的代码仍然冻结在栈下，被劫持的这条线程临时充当 CRIU 的“内线”，不断通过一条 Unix domain socket 接收控制器的命令、在目标进程内部干活、再把结果放回共享区\cite{src}。
+
+\subsection{内部命令协议与共享参数区}
+\Needspace{8\baselineskip}\begin{lstlisting}[style=pseudopy,caption={信号处置查询的同步调用语义（伪代码）},label={lst:5-1}]
+def query_actions(ctl):
+    args = shared_args(ctl)
+    send_command(ctl.socket, DUMP_SIGACTS)
+    ack = receive_reply(ctl.socket)
+    check_command_and_error(ack, DUMP_SIGACTS)
+    return copy_results(args)
+\end{lstlisting}
+
+代码块~\ref{lst:5-1} 展示了 CRIU 与 parasite 之间的内部同步 RPC（远程过程调用）流程：控制器往 Unix socket 发送一条命令号（例如 \id{DUMP_SIGACTS}），parasite 收到后一次性查完所有信号处置并写入共享参数区，再通过 socket 回发一条包含命令号和错误码的应答。一次 RPC 可以合并几十次系统调用，显著减少上下文切换\cite{src}。
+
+在代码接口上，\id{compel_rpc_call} 只负责发命令，\id{compel_rpc_sync} 只负责等应答，\id{compel_rpc_call_sync} 把两步合在一起。之所以提供拆开的接口，是因为有些命令（如传递文件描述符）需要在发完命令后、等应答前，穿插一步通过 socket 收发对象的操作。注意不要把这里的“CRIU 与 parasite 内部 RPC”和“外部 Python 客户端请求 \id{criu service} 执行转储的外层 RPC”混为一谈。
+
+\subsection{文件描述符与内存页的零拷贝传递}
+\textbf{传递文件描述符（\id{SCM_RIGHTS}）。} 目标进程里打开了 fd 3，但数字“3”只在目标进程自己的 fd 表里有意义，直接把数字 3 告诉 dumper 毫无用处。在 Linux 中，Unix domain socket 支持一种名为 \id{SCM_RIGHTS} 的辅助控制消息：当 parasite 执行 \id{DRAIN_FDS} 命令通过 \id{SCM_RIGHTS} 把 fd 3 发给 dumper 时，内核会把 fd 3 对应的\textbf{打开文件描述指针}直接安装到 dumper 的 fd 表里（dumper 收到后可能得到另一个编号，比如 fd 17，但指向的是同一个内核对象）。dumper 就能直接检查对象属性、记录共享关系以及它在目标进程里的原始编号 3，以便恢复时原样装回 3 号槽位。
+
+\textbf{传递内存页（\id{vmsplice} 与 \id{splice}）。} 要把目标进程几十上百兆的内存写进磁盘镜像，如果走传统路线，得先把数据从目标进程拷到内核、再拷进 dumper 用户态缓冲区、再拷回内核写磁盘，白白复制好几次。CRIU 在常规路径下采用 Linux 的零拷贝管道机制：控制器先创建一条管道，用 \id{SCM_RIGHTS} 把管道写端交给 parasite；parasite 在目标进程内部调用 \id{vmsplice}，直接把目标虚拟页的物理页引用“送入”管道（无需复制字节内容）；控制器再从管道读端调用 \id{splice}，让内核直接把页数据从管道送进磁盘文件 \id{pages-*.img} 或网络 socket。内存页的虚拟地址与来源属性记在索引文件 \id{pagemap} 中，纯字节流顺序写入 \id{pages} 文件，控制 socket 本身不传输这些内存页。
+
+\subsection{辅助代码的无痕撤出}
+全部采集完成后，\id{compel_stop_daemon} 通知 parasite 结束命令循环，借助 Linux 的信号返回机制（下一节会详细解释 \id{rt_sigreturn}）把线程切回应用原本的寄存器现场并保持受控暂停；随后 \id{compel_cure} 卸载临时映射和通信 socket。等到整份镜像落盘收尾，CRIU 才根据用户参数决定是终止源树还是放行恢复运行。因此，即使用户传入了 \id{-R}（\id{--leave-running}），应用也绝不会从 parasite 的最后一条指令误跑出去\cite{src}。
+
+上述机制分别由 Compel 的 RPC 通信模块以及 CRIU 的信号采集、parasite 执行与内存转储模块协同实现\cite{src}。需要补充的是，parasite 虽然在代码里常叫 daemon，但它并不是额外创建出来的后台进程，只是借用了目标进程的某一条线程临时扮演这个角色；对于像“每个线程独有的信号掩码”这类必须由特定线程自己查询的状态，Compel 另提供了按线程执行的捕获入口，不会用单条线程的结果去张冠李戴\cite{compel,src}。
+
+\section{恢复进程树与重建身份关系}
+把镜像写到磁盘上只完成了一半。现在来到 \id{criu restore}：目标机器上原本空无一物，CRIU 要如何从一堆镜像文件里，把一棵包含正确父子关系、进程号、进程组和会话的进程树重新“长”出来？
+
+恢复的第一步是读取 \id{pstree.img}。此时进程树只是恢复协调者（coordinator）内存里的一张拓扑结构图，目标应用进程一个都还没诞生。协调者整理好共享资源信息后，先创建\textbf{根任务（root task）}；随后，由根任务自己在自己的上下文里 \id{fork} 出子进程，子进程再 \id{fork} 出孙进程。如果偷懒让协调者一口气把所有任务都 \id{fork} 出来，它们就会全部变成兄弟进程，原本的父子关系（PPID）就全毁了\cite{src}。
+
+\subsection{树内父子关系与根任务的外部父进程}
+\Needspace{4\baselineskip}\begin{lstlisting}[language={},caption={根任务的外部父进程与内部父子关系},label={lst:6-1}]
+source:  shell      | supervisor  -> worker A, worker B
+target:  new parent | supervisor* -> worker A*, worker B*
+\end{lstlisting}
+
+PID 和 PPID 的恢复机制完全不同，需要分开讨论：
+\begin{itemize}
+\item \textbf{指定 PID}：Linux 默认按顺序分配新进程的 PID，但进程内部可能把自己的 PID 存成了变量或写进了锁文件，因此恢复时要尽量拿到原 PID。CRIU 的 \id{fork_with_pid} 在新内核上通过 \id{clone3} 的 \id{set_tid} 参数直接申请指定 PID（老内核则通过调整命名空间的 \id{ns_last_pid} 兼容）。前提是目标环境里那个 PID 当前没有被别的进程占着。
+\item \textbf{重建 PPID}：对进程树内部的 worker A 和 worker B 而言，只要它们是由恢复出来的 supervisor 亲手创建的，它们的 PPID 就自然等于 supervisor 的 PID，根本不需要“修改 PPID”。
+\item \textbf{根任务的外部父进程}：根任务（supervisor）原本的父进程（比如当时启动它的 shell）在被保存的进程树之外，目标机器上根本没有那个 shell。Linux 不允许随意篡改一个进程的 PPID。因此，新根任务的父进程只能由恢复方式决定：前台直接恢复时，由 CRIU 进程等待新根；后台脱离（\id{-d}）后，由所在 PID 命名空间的 init（PID 1）或 subreaper 进程接管；若指定 \id{--restore-sibling}，则通过 \id{CLONE_PARENT} 让新根与 CRIU 共享同一个父进程。
+\end{itemize}
+
+\subsection{会话（SID）与进程组（PGID）的重建}
+除了 PID 和 PPID，Linux 里还有两个专门服务于终端作业控制的编号：\textbf{进程组号（PGID）}和\textbf{会话号（SID）}。为什么光靠父进程号不够？设想你在同一个 shell 终端里同时运行两条命令：前台执行一条管道 \id{cmd1 | cmd2}，后台挂着一个 \id{cmd3 \&}。这三个进程的 PPID 都是同一个 shell。当你按下 Ctrl-C 时，内核怎么知道该中断 \id{cmd1} 和 \id{cmd2}，而不去打扰后台的 \id{cmd3}？
+
+Linux 的解法是引入两层分组：
+\begin{itemize}
+\item \textbf{进程组（PGID）}：把协同完成同一条命令的进程（如 \id{cmd1} 和 \id{cmd2}）编进同一个进程组，组内领头进程的 PID 就是组号（称为进程组长）；Ctrl-C 只发给终端当前的“前台进程组”。
+\item \textbf{会话（SID）}：把共享同一个控制终端的多个进程组（shell 自己、前台组、后台组）统归为一个会话，创建该会话的进程称为会话首进程（满足 $\text{PID} == \text{SID}$）。
+\end{itemize}
+
+明白这一点，就能看懂 CRIU 默认转储的一条常见报错。如果被保存的根进程不是会话首进程，说明它还挂在树外某个 shell 的会话里；到了目标机器上那个旧 shell 不存在，强行按旧 SID 重建会导致会话关系悬空。因此，CRIU 的进程树校验逻辑在默认路径下检查\textbf{根任务的虚拟 PID 是否等于根的 SID}（注意：只检查根任务，不要求每个子 worker 都是会话首进程）。实际使用中有两种规范处理方式：
+\begin{itemize}
+\item \textbf{独立运行（推荐用于后台服务）}：启动应用前，让非进程组长的根进程调用 \id{setsid()}（进程组长不能直接调用 \id{setsid()}，以免把原有组内成员扔在原会话里造成混乱\cite{sid}）。\id{setsid()} 会创建一个以自身 PID 为 SID 的全新会话并脱离控制终端，后续所有子进程自然继承该会话。本文的负载启动器正是通过 Python 的 \id{start_new_session=True} 实现这一点，并主动把标准输入/输出/错误重定向到文件（因为 \id{setsid()} 只脱离终端，不会自动关闭已经打开的终端 fd）。
+\item \textbf{作为 Shell 作业（\id{--shell-job}）}：如果根进程确实属于树外 shell 的会话，且用户接受恢复后接入恢复端的终端环境，就在 dump 和 restore 两侧同时加上 \id{--shell-job}。转储端放宽首进程检查；恢复端的 \id{prepare_pstree_for_shell_job()} 会把原本属于旧根会话的任务改挂到恢复端的 SID 下，并按条件处理 PGID。举例来说：假设原 shell 的 SID 是 400，作业根进程 PID 和 PGID 都是 510，子进程 PID 是 511；恢复端 shell 的 SID 是 800 且 510 未被占用，那么恢复后两个任务的 SID 都会从 400 改为 800，而由于根进程原本就是进程组长，两者的组号仍保持 510——这样既完成了会话迁移，又保留了树内原有的进程组关系。当然，树内自己另建的新会话不会被覆盖，原 shell 内存里的作业表也不会跟着镜像迁移。
+\end{itemize}
+
+\section{恢复协调者与任务间同步}
+\subsection{为什么多进程恢复需要同步屏障？}
+假设进程树里同时有 supervisor 和两个 worker 正在并发恢复。如果 supervisor 动作快，率先切回应用代码并立刻给 worker 发 \id{SIGUSR1}，而此时 worker 还没创建出来，信号就会发空；或者读端线程已经开始执行 \id{read}，写端进程还没把管道装好，读端就会误判 EOF。
+
+为了防止“跑得快的进程把恢复中途的半成品状态暴露给应用代码”，CRIU 在共享内存里建了一道\textbf{同步屏障（barrier）}，把整个恢复过程拆成若干严格有序的阶段。共享内存里只维护两个核心整数：当前阶段号 \id{start}，以及本阶段还没干完活的参与者计数 \id{nr_in_progress}\cite{src}。所有进程靠 Linux 的 \textbf{futex（快速用户态互斥机制）} 协同等待：
+
+\Needspace{10\baselineskip}\begin{lstlisting}[style=pseudopy,caption={阶段发布和参与者完成协议（伪代码）},label={lst:7-1}]
+def publish(stage):
+    remaining.set(participants(stage))
+    start.set_and_wake(stage)
+
+def finish(stage):
+    remaining.decrement_and_wake()
+    while start.load() == stage:
+        futex_wait(start, expected=stage)
+\end{lstlisting}
+
+代码块~\ref{lst:7-1} 精炼地展示了正常路径的协议逻辑，其中有两个非常经典的操作系统并发设计要点：
+\begin{enumerate}
+\item \textbf{必须先设好新计数，再更新阶段号}：如果先发布新阶段号，跑得快的任务醒来后就会去扣减上一阶段的旧计数，导致计数错乱。
+\item \textbf{\id{futex_wait(start, expected=stage)} 防止“丢唤醒”}：假设某个任务检查到 \id{start == stage}，正准备进入睡眠，恰在此时最后一个任务干完活、把 \id{start} 改成了下一阶段并调用了唤醒。如果用普通的“先判断再睡眠”，该任务会错过唤醒并永久睡死。而 \id{futex_wait} 在内核里原子地再次检查 \id{start} 是否仍等于 \id{expected}；一旦发现值已经变了，内核根本不让它睡，而是直接返回让它重新检查循环条件\cite{wait}。如果某任务中途出错，CRIU 会置位全局中止标记并广播唤醒所有等待者。
+\end{enumerate}
+
+\begin{table}[htbp]\centering\caption{恢复阶段与屏障参与者}\label{tab:7}\small\begin{tabularx}{\linewidth}{@{}p{52mm}p{31mm}Y@{}}\toprule
+阶段 & 参与者 & 该阶段解决的问题 \\
+\midrule
+ROOT\_TASK、\allowbreak PREPARE\_NAMESPACES & 根任务 & 建立后续任务继承的命名空间环境 \\
+FORKING、PRE\_RESTORER & 进程及辅助任务 & 按父子关系建树、设会话与准备文件 \\
+RESTORE & 线程及辅助任务 & 切入 restorer，重建内存与执行现场 \\
+RESTORE\_SIGCHLD、RESTORE\_CREDS & 线程 & 恢复信号处置与用户权限凭据 \\
+\bottomrule\end{tabularx}\end{table}
+
+随着恢复推进，参与者的计数单位也会动态变化（见 CRIU 恢复协调模块的 \id{stage_participants()} 与表~\ref{tab:7}）。例如在 \id{FORKING} 阶段，推进阶段切换的是根任务自己：根任务也是参与者之一，因此 \id{restore_wait_other_tasks()} 等的不是计数归零，而是\textbf{等到计数降为 1（只剩自己）}，就立刻切到 \id{PRE_RESTORER}。如果根任务傻等计数归零却又没先扣掉自己，就会发生死锁。
+
+\subsection{地址空间切换与 \id{rt_sigreturn} 执行权交还}
+到达 \id{RESTORE} 阶段时，各个目标进程虽然已经创建出来了，但它们此刻正在运行的依然是 CRIU 自己的程序代码和栈。这就引出一个非常棘手的问题：\textbf{如何用目标应用的内存映射替换掉自己当前的内存映射，同时不把自己正在执行的指令覆盖掉？}
+
+如果直接把应用的代码段映射到当前进程的地址空间，很可能正好撞上 CRIU 自己正在跑的指令地址，下一条指令一执行就会崩溃。CRIU 的做法非常巧妙：
+\begin{enumerate}
+\item 先在目标进程原本空闲的虚拟地址缝隙里（避开所有即将恢复的应用 VMA），开辟一块小小的“安全岛”，把一段极简的位置无关代码 \textbf{restorer}、恢复参数和一块临时栈放进去；
+\item 把 CPU 指针跳进这块安全岛上的 restorer，然后放心地把原本 CRIU 占用的旧代码段和旧栈全部卸载掉；
+\item 在清空后的地址空间里，严格按照镜像中的 \id{mm}、\id{pagemap} 和 \id{pages}，把应用的每一段 VMA 和每一页内存精准映射回原地址；
+\item 最后，restorer 需要在一条指令内把所有通用寄存器、栈指针 RSP 和指令指针 RIP 一次性恢复成应用冻结时的模样。单靠普通跳转指令 \id{jmp} 只能改 RIP，没法同时恢复所有寄存器和标志位。CRIU 借用了 Linux 内核处理信号返回的现成机制：\textbf{在栈上亲手拼出一份包含目标全部寄存器值的“信号帧（sigframe）”，然后调用 \id{rt_sigreturn} 系统调用}。Linux 内核处理 \id{rt_sigreturn} 时并不关心这个信号帧是不是自己之前压栈的，它只负责把信号帧里的全部寄存器原封不动地加载回 CPU。系统调用返回的一瞬间，CPU 就无缝落在了应用当初被冻结的那一条指令上，执行权正式交还给应用程序\cite{src}。
+\end{enumerate}
+
+\subsection{区分协调者与根任务的职责}
+最后理清两个容易混淆的角色：\textbf{恢复协调者（coordinator）}和\textbf{根任务（root task）}。协调者位于目标进程树之外，负责读取镜像、拉起根任务、推进后续全局阶段以及出错善后；而根任务本身就在目标进程树内部，处于目标命名空间之中，适合在其他任务准备好后完成命名空间内的收尾动作。
+
+以一棵包含 1 个根任务和 2 个单线程子任务（无额外辅助任务）的树为例：进入 \id{FORKING} 阶段时，未完成计数为 3。两个子任务各自建好树并报告完成后，计数依次从 3 降为 2、再降为 1。此时根任务等待“只剩自己”的条件已经满足，便独立推进阶段，无需协调者插手：
+\begin{lstlisting}[style=pseudopy,caption={根任务推进两个恢复阶段的条件（伪代码）}]
+def advance_root():
+    wait_until_only_root_remains(FORKING)
+    fini_restore_mntns()
+    publish(PRE_RESTORER)
+    prepare_local_files_and_creds()
+    wait_until_only_root_remains(PRE_RESTORER)
+    if new_mount_namespace:
+        remount_readonly_mounts()
+    stop_asyncd()
+    publish(RESTORE)
+\end{lstlisting}
+
+其中“重新挂载只读文件系统（\id{remount_readonly_mounts}）”很好地解释了为什么需要第二个屏障：在 \id{PRE_RESTORER} 阶段，其他子进程可能还需要在挂载点里准备临时文件或 socket，必须等所有子进程都跨过这一步，根任务才能把只读挂载点重新锁死为只读，否则后续操作会因权限不足而失败\cite{src}。进入 \id{RESTORE} 之后，计数口径切换为全部线程与辅助任务，再由协调者统一推进信号、凭据与最终放行阶段。
+
+\section{本章小结}
+回头看本章最开始的管道实验：恢复前后，内核分配的管道内部编号从 1171 变成了 1649，但 fd 3 与 fd 4 的编号及其端点配对关系原封不动，进程依然正确阻塞并能被唤醒。这揭示了状态恢复的一条核心规律：\textbf{应用程序依赖的是可观察的语义与引用关系，而不是内核底层不可见的内部编号}。下一章的增量镜像合并遵循同样的思想——应用程序只在乎某个虚拟地址上恢复出来的字节是否正确，至于这页字节原本存放在哪一轮的历史文件里，完全可以由离线工具重新组织。

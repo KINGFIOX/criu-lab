@@ -1,0 +1,21 @@
+\documentclass[twoside,fontset=ubuntu]{Style/ucasthesis}
+\usepackage{caption}
+\usepackage[super,numbers,list,table,math]{Style/artratex}
+\usepackage{Style/artracom}
+\input{Tex/layout}
+\title[基于 CRIU 的增量检查点合并与进程状态恢复]{基于 CRIU 的增量检查点合并与进程状态恢复}
+\author{王靳}\date{2026 年 12 月}
+\begin{document}
+\frontmatter\makecoverpage
+\input{Tex/abstract}
+\intobmk*{\clearpage}{\contentsname}\tableofcontents
+\mainmatter
+\input{Tex/intro}
+\input{Tex/criu}
+\input{Tex/merge}
+\input{Tex/ckptd}
+\input{Tex/evaluation}
+\input{Tex/conclusion}
+\intotoc*{\clearpage}{\bibname}\bibliography{Biblio/ref}
+\appendix\input{Tex/reproduce}
+\end{document}

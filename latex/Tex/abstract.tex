@@ -1,0 +1,23 @@
+\intobmk\chapter*{摘\quad 要}
+\pagenumbering{Roman}
+正在运行的程序不仅包含磁盘上的可执行文件，还包含操作系统内核为其维护的动态状态：CPU 寄存器、内存页、打开的文件和进程间的父子关系。周期性地把整棵进程树的这些状态保存到磁盘上，称为检查点（checkpoint）；程序崩溃或机器维护后，可以从较近的检查点恢复执行，而不必从头重算。
+
+为了避免每次保存都把未修改的内存页重复写入磁盘，增量检查点只记录自上一轮以来发生过改写的页，未改写的页则通过引用指向更早的历史目录。这种做法节省了单次写入量，却带来了目录之间的依赖关系：用户希望只保留最近若干个可恢复的时间点，但如果按创建时间直接删除最老的目录，较新检查点中未改写的页就会失去数据来源；反之，如果只把最新检查点合并成独立目录，较早的回滚点仍然依赖旧目录。本文围绕两个相互制约的问题展开：如何在不重新启动原程序的前提下，把给定检查点改写成不依赖任何历史目录的独立副本；以及当系统需要同时保护多个历史时间点时，如何确定仍必须保留的最小目录集合。
+
+本文首先从一次阻塞的管道读操作出发，梳理操作系统中进程执行所需的最小状态，分析 Linux 用户态检查点与恢复工具 CRIU 如何冻结进程树、借助注入目标进程的辅助代码采集进程内部状态，以及如何在恢复阶段重建进程树、会话关系、同步屏障和执行现场。在此基础上，本文在 CRIU 配套的镜像工具 CRIT 中实现了离线合并命令 \id{merge}，以目标检查点的页索引为准，沿父链逐段解析实存页数据并重写页索引与页文件，同时合并属性相同的相邻区间；在周期检查点管理程序 \id{ckptd} 中，以所有受保护恢复点的祖先目录并集作为安全回收的边界。本文给出了两项核心算法的正确性证明与适用前提，明确区分了目录结构完整、页数据逐字节等价以及应用恢复后继续正确运行这三个不同层次的验证目标。
+
+在实验验证方面，本文首先在限定模型上对全部页面更新组合进行了逐字节对照测试与异常输入回归，验证了离线合并的字节等价性与错误处理边界。随后在独立启动的 Kata guest 环境中，验证了包含父子进程和管道通信的自校验多进程负载在删除全部历史父目录后的跨 guest 独立恢复、按时间与序号选点回滚、多种采集方式对比以及基于页服务的预拷贝切换。实验表明，离线合并能够可靠消除单个检查点对祖先目录的依赖，而合并能否真正释放磁盘空间，还取决于其他受保护的恢复点是否仍在引用旧链。
+
+\keywords{进程状态恢复，增量检查点，镜像合并，依赖闭包}
+\clearpage\pagestyle{enfrontmatterstyle}
+\intobmk\chapter*{Abstract}
+A running program is more than an executable file on disk; it consists of dynamic state maintained by the operating system, including CPU registers, virtual memory pages, open files, and process relationships. Periodically saving this state to disk—known as checkpointing—allows a process tree to resume from a recent point after a failure or maintenance event without restarting from scratch.
+
+To avoid repeatedly writing unchanged memory pages, incremental checkpointing records only pages modified since the previous round and links unchanged pages to earlier directories. While this reduces per-round writes, it introduces dependencies across recovery points: deleting the oldest directory by age can break a newer checkpoint, whereas consolidating only the newest snapshot does not protect earlier rollback targets. This report addresses two coupled questions: how to eliminate a selected checkpoint's ancestor dependencies offline without running the application, and how to determine the minimal set of directories that must remain on disk when multiple recovery points are retained.
+
+Starting from a blocked pipe read, we break down the minimal execution state of a Linux process and examine how CRIU freezes a process tree, injects helper code to inspect process-private state, and reconstructs process hierarchies, sessions, synchronization barriers, and register contexts during restoration. We then implement an offline \id{merge} command in CRIT that resolves each address range requested by the leaf checkpoint along its ancestor chain, rewrites the page index and payload, and coalesces adjacent compatible entries. In the periodic manager \id{ckptd}, we compute the union of ancestor chains for all retained recovery points as the reclamation boundary. We prove the correctness of both algorithms under explicit preconditions and distinguish structural integrity, byte-level equivalence, and post-restore application progress.
+
+In evaluation, we verify byte-level equivalence and error handling through exhaustive update-pattern checks and boundary regression tests on a bounded model. Across independent Kata guest kernels, we validate standalone cross-guest restoration of a self-checking multiprocess workload after removing all ancestor directories, point-in-time rollback by timestamp and sequence number, comparison of checkpoint capture modes, and page-server precopy migration. The results confirm that offline consolidation reliably eliminates a single checkpoint's ancestor dependencies, while actual storage reclamation still depends on whether other retained recovery points reference the old chain.
+
+\KEYWORDS{Process restoration, Incremental checkpointing, Image consolidation, Dependency closure}
+\clearpage\pagestyle{frontmatterstyle}
