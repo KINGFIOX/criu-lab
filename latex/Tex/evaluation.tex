@@ -1,0 +1,182 @@
+\chapter{实验设计与结果分析}\label{ch:eval}
+\section{实验问题与判定标准}
+要全面验证一套检查点合并与管理系统，光跑一次“恢复成功”远远不够。本章把实验拆成三个互补的层次：
+\begin{enumerate}
+\item \textbf{第一层（穷举字节对照）}：在“三层、每层四页”的受控模型上，穷举所有可能的页面更新组合，把 \id{crit merge} 的输出与独立参考实现逐字节比对。这一层能精确揪出哪怕 1 个字节的偏移错误，但它测的只是内存页解析，不包含完整的操作系统进程状态。
+\item \textbf{第二层（真实应用恢复与选点）}：在独立内核中运行带父子进程、管道通信与内存自检的真实多进程负载 \id{mpc}，删除全部历史父目录后执行恢复，核对进程号、内存一致性和后续运行进展。这一层覆盖了完整的 CRIU 恢复链路，但应用自检不会逐字节扫描进程的全部内存。
+\item \textbf{第三层（采集方式与跨 guest 迁移测量）}：对比六种不同采集方式的单次冻结时间、累计写页量、目录体积与恢复耗时，并检验基于页服务（\id{page-server}）的跨 guest 预拷贝切换路径。
+\end{enumerate}
+
+本章实验在独立启动的 Kata guest 环境中运行，结果分表呈现。需要明确：独立 Kata guest 内核之间不共享内存和 PID 空间，但不等同于两台物理服务器，因此跨 guest 转移实验不汇报物理网卡带宽。
+
+\subsection{自校验多进程负载 \id{mpc} 的工作原理与断言依据}
+如果只拿单进程休眠程序测试，恢复后进程虽然存活，却无法判断内存页是否缺漏、父子管道是否断裂或共享内存是否失步。为此，本文编写了专门的自校验多进程负载 \id{mpc}（完整 C 实现见附录~\ref{app:mpc}），在一个程序里同时覆盖五类核心操作系统状态：
+\begin{itemize}
+\item \textbf{父子进程树}：1 个监督进程（supervisor）通过 \id{fork} 派生出 2 个工作进程（worker），按序号 \id{index} 编号为 0 和 1；
+\item \textbf{匿名私有内存}：每个 worker 分配 8 MiB 匿名私有内存 \id{memory}（2048 个 4 KiB 页）以及等长的期望数组 \id{expected}；
+\item \textbf{父子匿名共享内存}：supervisor 在 \id{fork} 之前映射一块共享内存数组 \id{shared_generations}，每个 worker 只向自己对应的槽位 \id{shared_generations[index]} 写入最新进度，互不覆盖；
+\item \textbf{进程间管道}：supervisor 为每个 worker 建立一对管道，分别用于下发单字节命令（\id{command_fd}）和回收校验报告（\id{report_fd}）；
+\item \textbf{信号处理}：supervisor 注册 \id{SIGUSR1} 触发状态自检、\id{SIGTERM} 触发有序退出。
+\end{itemize}
+
+图~\ref{fig:mpc-arch} 给出了 \id{mpc} 的进程拓扑、共享与私有内存划分以及管道通信方向。其中 \id{shared_generations} 与四根管道均在 \id{fork} 之前创建，由父子进程共享；每个 worker 的 8 MiB \id{memory} 与 \id{expected} 则在 \id{fork} 之后各自私有分配，进程间互不可见。整个程序不使用互斥锁或条件变量，父子间同步依靠两项机制：一是管道的阻塞/非阻塞配合——worker 以非阻塞模式（\id{O_NONBLOCK}）轮询 \id{command_pipe}，无命令时不阻塞并继续推进计算；supervisor 发完 \id{'v'} 后则在 \id{report_pipe} 上阻塞等待，直到 worker 扫完 2048 页回传报告才唤醒。二是共享内存采用单写者单读者模式，每个槽位仅由对应 worker 写入、仅由 supervisor 读取，无需加锁。
+
+\begin{figure}[htbp]\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  proc/.style={draw=ink!75,rounded corners=2pt,fill=softblue,font=\footnotesize,align=center,inner sep=4.5pt},
+  shm/.style={draw=ink!75,rounded corners=2pt,fill=softamber,font=\footnotesize,align=center,inner sep=4pt},
+  ext/.style={font=\footnotesize,align=center},
+  arr/.style={-{Stealth[length=2mm]},thick,ink!80},
+  darr/.style={-{Stealth[length=2mm]},thick,codefg!85}
+]
+  \node[proc,minimum width=44mm] (sup) at (0, 3.1) {\textbf{supervisor（父进程）}\\{\scriptsize 信号处理、汇总校验}};
+  \node[ext] (sig) at (-4.1, 3.1) {\id{SIGUSR1}\\{\scriptsize 触发自检}};
+  \node[ext] (out) at (4.1, 3.1) {\id{status} 文件\\{\scriptsize 输出 PASS/FAIL}};
+  \draw[arr] (sig.east) -- (sup.west);
+  \draw[arr] (sup.east) -- (out.west);
+
+  \node[shm,minimum width=34mm] (shm) at (0, 0.85) {\textbf{匿名共享内存}\\{\scriptsize\id{shared_generations[0..1]}}};
+
+  \node[proc,fill=softgreen,minimum width=38mm] (w0) at (-4.2, -1.65) {\textbf{worker 0（子进程）}\\{\scriptsize 私有 8 MiB \id{memory} + \id{expected}}};
+  \node[proc,fill=softgreen,minimum width=38mm] (w1) at (4.2, -1.65) {\textbf{worker 1（子进程）}\\{\scriptsize 私有 8 MiB \id{memory} + \id{expected}}};
+
+  \draw[darr] (w0.north east) -- node[sloped,below=2pt,font=\scriptsize]{写 \id{[0]}} (shm.south west);
+  \draw[darr] (w1.north west) -- node[sloped,below=2pt,font=\scriptsize]{写 \id{[1]}} (shm.south east);
+  \draw[darr] (shm.north) -- node[right=2pt,font=\scriptsize]{读 $s$} (sup.south);
+
+  \draw[arr] ($(sup.south west)+(0.2,0)$) -- ++(0,-0.4) -| node[left=2pt,pos=0.78,font=\scriptsize,align=right]{\id{command_pipe}\\{\scriptsize 非阻塞读 \id{'v'}}} ($(w0.north west)+(0.25,0)$);
+  \draw[arr] ($(w0.north)+(0.0,0)$) |- ($(sup.south west)+(0.8,-0.7)$) -- ($(sup.south west)+(0.8,0)$);
+  \node[font=\scriptsize] at (-2.95, 1.65) {\id{report_pipe}};
+
+  \draw[arr] ($(sup.south east)+(-0.2,0)$) -- ++(0,-0.4) -| node[right=2pt,pos=0.78,font=\scriptsize,align=left]{\id{command_pipe}\\{\scriptsize 非阻塞读 \id{'v'}}} ($(w1.north east)+(-0.25,0)$);
+  \draw[arr] ($(w1.north)+(0.0,0)$) |- ($(sup.south east)+(-0.8,-0.7)$) -- ($(sup.south east)+(-0.8,0)$);
+  \node[font=\scriptsize] at (2.95, 1.65) {\id{report_pipe}};
+\end{tikzpicture}%
+}
+\caption{自校验多进程负载 \id{mpc} 的进程拓扑、共享内存与管道通信结构}\label{fig:mpc-arch}
+\end{figure}
+
+运行时，每个 worker 使用独立随机种子（\id{seed = index + 1}），每 10 毫秒执行一轮：随机挑选 $u = 12$ 个页，将单调递增的 \id{generation} 同时写进该页开头的 64 位整数与 \id{expected[page]}；整轮 $u$ 次写入全部完成后，再把当前 \id{generation} 写入共享内存 \id{shared_generations[index]}，随后非阻塞检查命令管道。其核心运行与自校验流程可用如下 Python 风格伪代码概括：
+
+\Needspace{14\baselineskip}\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={自校验多进程负载 \id{mpc} 的核心流程（伪代码）},label={lst:10-1}]
+def run_worker(index, command_fd, report_fd, pages_per_worker, touches_per_tick):
+    memory = [0] * pages_per_worker
+    expected = [0] * pages_per_worker
+    generation = 0
+    seed = index + 1
+    set_nonblocking(command_fd)
+    while True:
+        for _ in range(touches_per_tick):
+            page = next_rand(seed) % pages_per_worker
+            generation += 1
+            memory[page] = generation
+            expected[page] = generation
+        shared_generations[index] = generation
+        command = try_read_one_byte(command_fd)
+        if command is not None:
+            mismatched = sum(memory[p] != expected[p] for p in range(pages_per_worker))
+            write_all(report_fd, (generation, mismatched))
+            if command == 'q':
+                exit(0)
+        sleep_ms(10)
+
+def publish_status(command, touches_per_tick, status_path):
+    inconsistent = 0
+    for index, link in enumerate(worker_links):
+        shared_before = shared_generations[index]
+        write_all(link.command_fd, command)
+        generation, mismatched = read_exact(link.report_fd)
+        lag = generation - shared_before
+        if mismatched > 0 or not (0 <= lag <= 2 * touches_per_tick and lag % touches_per_tick == 0):
+            inconsistent += 1
+    verdict = "FAIL" if inconsistent > 0 else "PASS"
+    atomic_write_status(status_path, verdict)
+\end{lstlisting}
+
+收到 \id{SIGUSR1} 后，supervisor 调用 \id{publish_status} 对每个 worker 依次执行两类内部断言，并结合外部测试脚本的连续性断言共同判定恢复是否成功：
+\begin{enumerate}
+\item \textbf{私有内存逐页断言（\id{mismatched == 0}）}：每次改写页首时，worker 都把同一 \id{generation} 同步写入 \id{memory[page]} 和 \id{expected[page]}。若恢复或合并过程中出现缺页、错页或偏移错位，扫描全部 2048 页即可立刻发现两者不等。
+\item \textbf{共享内存同步断言（$0 \le g - s \le 2u$ 且 $(g - s) \bmod u = 0$）}：这里 $s$ 是 supervisor 发命令前从 \id{shared_generations[index]} 读到的值，$g$ 是 worker 收到命令后经管道回传的 \id{generation}。因为 worker 永远在跑完一整轮 $u = 12$ 次写入后才更新共享内存并检查管道，正常的 $s$ 与 $g$ 必为 $u$ 的整数倍；由于父子进程并发运行，在 supervisor 读完 $s$ 到 worker 读到命令的间隙内，worker 可能恰好又跑完 0、1 或 2 轮，因此允许至多 $2u$（约 20 毫秒）的调度余量。如果恢复时匿名共享内存映射断开（父子各自变成互不相通的私有拷贝），父进程读到的 $s$ 会停滞在旧值，而 worker 的 $g$ 持续增长，很快触发 $g - s > 2u$ 判 \id{FAIL}；若数据损坏或回退，则会触发 $g < s$ 或 $(g - s) \bmod u \ne 0$ 判 \id{FAIL}。
+\item \textbf{进程身份与连续推进断言}：每次恢复后，测试脚本都会删掉旧 PID 文件、核对新生成的 \id{restore.pid} 与原 PID 一致，并间隔 0.25 秒连续触发两次自检。单次 \id{PASS} 仅说明恢复瞬间状态自洽；只有两次均返回 \id{verdict=PASS} 且两个 worker 的 \id{generation} 都严格递增，才能证明进程树在恢复后仍正常调度，且信号与管道通信均完好。
+\end{enumerate}
+
+\section{页内容等价性与异常输入}
+\subsection{三层四页的 256 组穷举对照}
+为验证第~\ref{ch:merge}~章的跨层解析与偏移计算，穷举对照脚本（完整代码见附录~\ref{app:exhaust}）构造了一个确定性模型：
+\begin{itemize}
+\item 第 1 层（根层）写入 4 个基页；第 2 层和第 3 层各用一个 4 位二进制掩码表示哪些页在本层发生了更新，未更新的页标记为 \id{PE_PARENT}。
+\item 为了防止任何两层或两页的内容巧合撞车，每个更新页的 4096 字节全部填为由层号 $d$ 和页号 $i$ 唯一决定的字节值 $1 + 4d + i$。
+\item 独立参考实现根本不读 \id{pagemap}，也不做跨层递归，只在内存里维护 4 个字节串，按掩码直接覆盖；而待测端把连续同类页合并为区间、编码成真实 CRIU 镜像目录，再把第 3 层交给实际的 \id{crit merge}（\id{merge_cmd}）执行合并。
+\end{itemize}
+
+两轮各有 $2^4 = 16$ 种更新掩码，共计 $2^4 \times 2^4 = 256$ 种组合。每一组都严格检查四项条件：① 命令返回成功；② 输出 \id{pages} 文件与参考数组拼接结果逐字节完全一致；③ 输出 \id{pagemap} 收敛为一条起点、长度和标志均正确的 4 页实存区间；④ 输出目录不存在 \id{parent} 符号链接。
+
+实测 256 条增量链全部通过，累计逐字节核对 1024 页、4194304 字节无一偏差。该测试证明了所定义模型下的全部跨层分段组合均正确，但不等同于覆盖任意层数、稀疏地址洞或所有 CRIU 镜像类型。
+
+\subsection{负例与边界回归}
+除穷举对照外，\id{crit merge} 的专项回归测试套件还包含八项测试，覆盖：父页内联、相邻区间的属性与连续性限制、兼容页数上限、多层递归父引用、循环父链检测、父层缺段检测、压缩链拒绝以及输出目录已存在保护。实测脚本返回 \id{PASS: crit merge}。特别地，在“父层缺段”用例中，测试不仅断言命令报错退出，还断言目标路径上没有生成输出目录、同级目录也没有残留临时目录——从而同时验证了“能发现错误”和“不把半成品暴露给后续恢复”。
+
+\section{独立恢复与时间点选择}
+\subsection{跨 guest 独立恢复：删光父链后能否复活？}
+检验一个合并后的检查点是否真正脱离了历史依赖，最有说服力的办法不是只看 \id{parent} 软链接删没删，而是把它单独拷贝到一台\textbf{完全没有历史祖先目录}的新内核里直接恢复。
+
+在 \id{ckptd} 的 \id{transfer} 端到端测试中，源 Kata guest（\id{boot_id} 前缀 \id{cec66e69}）先生成三层链 $3 \to 2 \to 1$，再执行 \id{merge --seq 3} 把第 3 轮合并为独立目录。随后宿主机\textbf{只把 \id{000003} 这一个目录}传到全新的目标 Kata guest（\id{boot_id} 前缀 \id{24b26583}）上。目标 guest 上根本不存在 \id{000001} 和 \id{000002}，恢复与两次自检的实测日志如下\cite{lab}：
+
+\Needspace{6\baselineskip}\begin{lstlisting}[language={},caption={仅传输合并目录后的恢复日志},label={lst:9-2}]
+000003 merged   parent=None
+restored checkpoint 000003 as pid 1001
+pid=1001 generations=[1908, 1932] verdict=PASS
+pid=1001 generations=[2268, 2292] verdict=PASS
+\end{lstlisting}
+
+可以看到，目标 guest 在完全缺少 1、2 两层的情况下，成功以原 PID 1001 恢复了整棵进程树，两次自检均为 \id{PASS}，且两个 worker 的计算代数从 \id{[1908, 1932]} 稳步推进到 \id{[2268, 2292]}。这里再次提醒：合并消除的是对\textbf{历史镜像目录}的依赖，目标环境仍然需要具备匹配的可执行文件与系统共享库；此外，该实验属于离线目录转移，不测量在线停机窗口。
+
+\subsection{按时间与序号选点回滚的进度证据}
+为了验证 \id{ckptd} 能够准确回到指定的历史时刻，端到端测试脚本在第 2 轮和第 3 轮创建时间的中点构造了 \id{--before} 参数（预期命中 000002），恢复验证并终止该进程后，再用 \id{--seq 1} 进一步回退到更早的 000001。表~\ref{tab:12} 汇总了四个场景的实测代数（每格的两个数字分别对应两个 worker，每行两次自检均返回 \id{PASS}）\cite{lab}。
+
+\begin{table}[htbp]\centering\caption{按时间点和序号选择恢复的实测结果}\label{tab:12}\small\begin{tabularx}{\linewidth}{@{}Ylll@{}}\toprule
+场景与选择器 & 实际序号 & 恢复后第一次 & 恢复后第二次 \\
+\midrule
+periodic 默认最新 & 000005 & 3300、3324 & 3660、3684 \\
+rollback 按时间 & 000002 & 1356、1380 & 1716、1740 \\
+rollback 按序号 & 000001 & 828、840 & 1188、1200 \\
+transfer 目标机 & 000003 & 1908、1932 & 2268、2292 \\
+\bottomrule\end{tabularx}\end{table}
+
+两次 rollback 恢复出来的 PID 都是 1001——如果只检查 PID，哪怕选错了版本测试也会蒙混过关。而表~\ref{tab:12} 中的代数提供了硬证据：回到 000001 后两个 worker 的首次读数（828、840）明显低于回到 000002 时的首次读数（1356、1380），并且各自在第二次自检时继续增长。另外，在 \id{periodic} 场景里，原进程被杀死前的最后一次报告是 3900、3924，高于恢复 000005 后的 3300、3324——这与第~\ref{ch:criu}~章里 101 退回 100 是同一个道理：周期检查点保存的是最近一次完成的快照，而不是崩溃前最后一条指令。
+
+\section{采集方式对比与跨 guest 迁移}
+\subsection{六种检查点方式的单次对照}
+在内核版本为 \id{6.18.62-criu-cma} 的 Kata guest 中，基准测试脚本对六种不同的 CRIU 采集方式各自启动独立 \id{mpc} 进程进行单次测量（六组均返回 \id{PASS} 且 \id{continuity=True}）\cite{lab}。阅读表~\ref{tab:13} 时请注意各列口径：\textbf{冻结时间}仅统计最后一轮 \id{dump} 的暂停窗口；\textbf{累计写页}把该方式所有轮次的写页数相加；\textbf{目录大小}统计工作目录下全部文件；\textbf{恢复时间}单独测量。
+
+\begin{table}[htbp]\centering\caption{六种采集方式的单次测量}\label{tab:13}\small\begin{tabularx}{\linewidth}{@{}lrrrrr@{}}\toprule
+方式 & 轮数 & 冻结（微秒） & 累计写页 & 目录（B） & 恢复（ms） \\
+\midrule
+dump & 1 & 214244 & 4184 & 17297293 & 67.6 \\
+dump-compressed & 1 & 63551 & 4182 & 301915 & 62.6 \\
+predump-splice & 2 & 62093 & 8303 & 34243261 & 66.3 \\
+predump-read & 2 & 69886 & 8303 & 34230310 & 68.9 \\
+predump-splice-x3 & 4 & 63313 & 16539 & 68113554 & 74.1 \\
+snapshots-x3 & 4 & 68647 & 16541 & 68243619 & 77.7 \\
+\bottomrule\end{tabularx}\end{table}
+
+从表~\ref{tab:13} 可以观察到两点：第一，压缩模式（\id{dump-compressed}）的目录体积最小（约 301 KiB），这是因为 \id{mpc} 只改写了每个 4 KiB 页开头的 8 个字节、其余 4088 字节全是 0，极易压缩，不能直接把这一压缩比推广到随机高熵数据。第二，把 \id{pre-dump} 从 1 轮增加到 3 轮，累计写页数几乎翻倍（从 8303 涨到 16539），最终冻结时间却没有继续下降。这表明在工作集持续被改写的情况下，增加预拷贝轮数可能显著放大总写入量，而未必能进一步压缩最终停机窗口。
+
+\subsection{页服务方式的跨 guest 切换}
+本节检验第~\ref{ch:store}~章提到的另一种跨机路径：基于 \id{page-server} 的预拷贝迁移。本实验独立于 \id{ckptd} 的目录复制接口，使用两台独立的 Kata guest（\id{boot_id} 前缀分别为 \id{afbaf4e9} 和 \id{1ce0f812}，内核 \id{6.18.62-criu-cma}），每个 worker 分配 64 MiB（比表~\ref{tab:13} 中的 8 MiB 大 8 倍，因此两表耗时不可直接横向比较）。
+
+\begin{table}[htbp]\centering\caption{两轮预拷贝和最终转储的页文件观测}\label{tab:live}
+\small\begin{tabular}{@{}lrrl@{}}\toprule
+阶段 & 源端页文件（B） & 目标页文件（B） & 进度读取位置与结果\\\midrule
+第一次预拷贝 & 0 & 20779008 & 源端 4020、4008\\
+第二次预拷贝 & 0 & 21561344 & 源端 7092、7092\\
+最终转储 & 0 & 24367104 & 恢复后 8928、8928\\\bottomrule
+\end{tabular}\end{table}
+
+实验启动时两名 worker 的代数为 2316、2328。如表~\ref{tab:live} 所示，两轮预拷贝期间源端进程继续推进到 4020/4008 与 7092/7092，而\textbf{源端本地页文件始终为 0 字节}，三轮页数据全部经网络 socket 直推到了目标端。最终暂停源端后，脚本另行传输了 24 个非内存元数据文件（共 2086191 字节），目标端恢复出的 PID 仍为 7，自检返回 \id{PASS}，代数从断点续跑到 8928、8928。由于最终轮的页文件（约 24.37 MB）并未比前两轮更小，本次试验只证实了页服务直推路径和执行连续性，不声称预拷贝对此负载一定缩短了停机。
+
+以发起最终转储到目标恢复命令返回作为切换窗口，脚本测得：最终转储 2080 毫秒、元数据复制 402 毫秒、目标恢复 2156 毫秒，合计 4638 毫秒。该窗口包含了外部调度命令的开销，不包含之前的预拷贝轮次和之后的状态查询，也不等同于真实网络客户端感知的首条成功请求时延。
+
+\section{有效性边界}
+最后明确本组实验的结论边界：第一，虽然固定了负载源码和初始随机种子，但周期采样按固定时间间隔等待而非固定代数触发，各次运行实际执行的写入次数略有波动；第二，六种采集方式与页服务迁移均为单次对照观测，旨在验证路径语义与数量级差异，不作为跨硬件平台的统计排名保证；第三，独立 Kata guest 运行在同一宿主机上，跨 guest 切换耗时不包含广域网传输与外部业务重连开销。

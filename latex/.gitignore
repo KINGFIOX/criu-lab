@@ -1,0 +1,12 @@
+/Thesis.aux
+/Thesis.bbl
+/Thesis.blg
+/Thesis.log
+/Thesis.out
+/Thesis.pdf
+/Thesis.toc
+/Thesis.synctex.gz
+!Data/pair*.log
+!Img/ucas_logo.pdf
+
+build

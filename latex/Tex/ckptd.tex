@@ -1,0 +1,175 @@
+\chapter{周期检查点管理程序的设计与实现}\label{ch:store}
+\section{管理对象与策略参数}
+前面两章分别解决了“如何保存与恢复一个进程树”（CRIU）以及“如何把单个增量检查点合并成独立目录”（\id{crit merge}）。但在长期运行的系统中，单次命令还回答不了三个日常运维问题：
+\begin{enumerate}
+\item 下一轮增量转储应该以哪一个历史目录作为父层？
+\item 当管理员要求保留最近 $K$ 个可恢复时间点时，哪些旧目录现在就能删，哪些必须继续留着？
+\item 发生故障后，如何按时间或序号挑出一个结构完好的检查点来恢复？
+\end{enumerate}
+
+本文实现的周期检查点管理程序 \id{ckptd} 把这些管理决策放在 CRIU 之外：由 Python 负责定时调度、元数据记录、链长控制、依赖回收与选点恢复，而底层真正的进程冻结、页采集与进程树重建依然交给 CRIU 完成\cite{lab}。
+
+在 \id{ckptd} 的设计中，一个存储目录对应一条受管理任务的时间线。每个检查点分配一个单调递增的序号（如 \id{000001}、\id{000002}），并在元数据里记录创建时间、源进程 PID、检查点类型（全量、增量或已合并）、父序号以及 CRIU 转储统计。这里同时维护了两份父子关系表示：
+\begin{itemize}
+\item \textbf{管理端元数据中的 \id{parent} 序号}：供 \id{ckptd} 快速遍历依赖图、选点和计算回收集合；
+\item \textbf{镜像目录内实际的 \id{parent} 符号链接}：供 CRIU 在执行恢复时按其原生协议沿链读取祖先页文件。
+\end{itemize}
+两份表示必须保持一致；只要校验发现元数据与磁盘上的软链接不符，管理端就会拒绝把该检查点标记为可恢复。
+
+用户通过两个正整数参数控制保留与合并策略：
+\begin{itemize}
+\item \textbf{保留窗口 $K$（\id{--keep-last}）}：系统必须保证最近 $K$ 个时间点都可以被独立选中并恢复；
+\item \textbf{最大链长 $D$（\id{--max-depth}）}：允许的最长依赖链长度（包含当前检查点本身）。一旦新生成的检查点链长超过 $D$，就触发离线合并把它压缩为长度为 1 的独立点。
+\end{itemize}
+这两个参数分别约束“能回滚多远”和“单次恢复最多跨多少层读页”，并不直接设定磁盘字节上限。本文的存储模型限定为单写者、无并发外部删除且不存在目录外隐含引用的本地仓库。
+
+\section{依赖闭包与安全回收}
+\subsection{最小必须保留集合的数学表达}
+把已提交的所有检查点目录看作图的顶点集合 $V$。如果检查点 $v$ 的父层是 $p(v)$，就画一条从新指向旧的有向边 $v \to p(v)$。对任意检查点 $v$，记 $A(v)$ 为从 $v$ 出发沿父指针一直追到根所经过的全部目录（包含 $v$ 本身和它的所有祖先）。记 $S_K \subseteq V$ 为序号最大的至多 $K$ 个检查点（即用户要求保护的最近 $K$ 个恢复点）。管理程序计算必须保留的目录集合 $H$ 和允许安全删除的目录集合 $G$：
+\begin{equation}\label{eq:closure}
+ H=\bigcup_{v\in S_K} A(v),\qquad G=V\setminus H.
+\end{equation}
+
+\textbf{命题 2（依赖闭包的最小性）。} 在元数据与实际软链接一致、父链完整无环且不再重写已有镜像的前提下，$H$ 是保证 $S_K$ 中每个检查点都保持父链完整所需的唯一最小目录集合。
+
+\textbf{证明。} 分两步验证：
+\begin{itemize}
+\item \textbf{充分性（删掉 $G$ 不会破坏任何受保护点）}：对任意一个受保护的恢复点 $v \in S_K$，按定义它的全部祖先都在 $A(v)$ 里，而 $A(v) \subseteq H$。因此删除 $G = V \setminus H$ 之后，$v$ 沿父链追溯所需的每一个目录都依然完好。
+\item \textbf{必要性（$H$ 中少留任何一个都会出事）}：假设某个保留方案漏掉了 $H$ 中的任意一个目录 $u$。因为 $u \in \bigcup_{v \in S_K} A(v)$，必然至少存在一个受保护点 $v \in S_K$ 使得 $u \in A(v)$。如果 $u = v$，那目标恢复点本身就被删掉了；如果 $u \ne v$，那 $v$ 在恢复时沿父指针回溯必然撞上缺失的目录 $u$。两种情况都违背了保留 $S_K$ 的要求。证毕。
+\end{itemize}
+
+需要指出，这里的“最小”是针对\textbf{当前目录依赖图}而言的，并不等于所有可能编码方式下的“最小磁盘字节数”。例如，某次增量转储虽然建立了 \id{parent} 链接，但碰巧所有页都被重写了、实际上没有一页需要回溯父目录；按当前目录级策略，系统仍会保留其父目录。如果先扫描全量页确认无引用并去掉软链接，依赖图就发生了变化，此时应按新图重新代入式~\eqref{eq:closure} 计算。
+
+\subsection{五轮快照中的“延迟回收”现象}
+为了直观看到命题 2 在真实运行中的效果，下面配置 \id{--keep-last 2 --max-depth 3}（即保留最近 2 个恢复点、链长超过 3 时触发合并），间隔 0.5 秒对 PID 为 1001 的负载连续执行五轮周期快照\cite{lab}。表~\ref{tab:10} 列出每轮实测结果，图~\ref{fig:ckptd-5round} 直观画出第 4 轮与第 5 轮的依赖图差异。
+
+\begin{table}[htbp]\centering\caption{五轮周期快照的依赖与回收结果}\label{tab:10}\small\begin{tabularx}{\linewidth}{@{}cllYr@{}}\toprule
+轮次 & 本轮结果 & 要保护的恢复点 & 回收后目录 & 冻结时间（微秒） \\
+\midrule
+1 & 全量 & 1 & 1 & 236600 \\
+2 & 2 $\to$ 1 & 1、2 & 1、2 & 88911 \\
+3 & 3 $\to$ 2 & 2、3 & 1、2、3 & 82721 \\
+4 & 4 合并为独立点 & 3、4 & 1、2、3、4 & 87574 \\
+5 & 5 $\to$ 4 & 4、5 & 4、5 & 70007 \\
+\bottomrule\end{tabularx}\end{table}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[
+  nd/.style={draw=ink!70,rounded corners=2pt,minimum width=10mm,minimum height=6mm,font=\footnotesize,align=center},
+  keep/.style={nd,fill=softgreen,thick},
+  anc/.style={nd,fill=softamber},
+  dead/.style={nd,fill=gray!15,dashed,text=muted},
+  arr/.style={-{Stealth[length=2mm]},thick,ink!80},
+  darr/.style={-{Stealth[length=2mm]},dashed,gray!60}
+]
+  % Round 4
+  \node[font=\footnotesize\bfseries,anchor=west] at (0, 1.35) {第 4 轮结束（保护 $S_2=\{3,4\}$，必须保留 $H=\{1,2,3,4\}$）：};
+  \node[anc] (r4_1) at (1.0, 0.55) {1};
+  \node[anc] (r4_2) at (2.8, 0.55) {2};
+  \node[keep] (r4_3) at (4.6, 0.55) {3};
+  \node[keep] (r4_4) at (6.8, 0.55) {4\\{\scriptsize(独立)}};
+  \draw[arr] (r4_2) -- (r4_1);
+  \draw[arr] (r4_3) -- (r4_2);
+
+  % Round 5
+  \node[font=\footnotesize\bfseries,anchor=west] at (0, -0.55) {第 5 轮结束（保护 $S_2=\{4,5\}$，保留 $H=\{4,5\}$，安全删除 $1,2,3$）：};
+  \node[dead] (r5_1) at (1.0, -1.35) {1};
+  \node[dead] (r5_2) at (2.8, -1.35) {2};
+  \node[dead] (r5_3) at (4.6, -1.35) {3};
+  \node[keep] (r5_4) at (6.8, -1.35) {4\\{\scriptsize(独立)}};
+  \node[keep] (r5_5) at (9.0, -1.35) {5};
+  \draw[darr] (r5_2) -- (r5_1);
+  \draw[darr] (r5_3) -- (r5_2);
+  \draw[arr] (r5_5) -- (r5_4);
+\end{tikzpicture}
+\caption{五轮周期快照中的延迟回收：浅绿为受保护恢复点 $S_2$，浅黄为因传递依赖保留的祖先，虚线灰框为安全回收目录}\label{fig:ckptd-5round}
+\end{figure}
+
+这个现象值得细看：明明设置了“只保留最近 2 个恢复点”，为什么第 4 轮刚刚把 4 合并成了独立点，磁盘上却反而同时留着 1、2、3、4 四个目录？原因就在图~\ref{fig:ckptd-5round} 里：第 4 轮结束时，最近 2 个受保护点是 3 和 4；离线合并只切断了 4 的父链，\textbf{并没有改写 3 $\to$ 2 $\to$ 1 这条旧链}。只要 3 还在保护窗口里，1 和 2 就绝对不能删。直到第 5 轮到来，受保护点滑动到 4 和 5，而 5 只指向已经独立的 4，整条旧链 3 $\to$ 2 $\to$ 1 才彻底无人引用，被一次性按逆序（3、2、1）安全删除。另需注意，表~\ref{tab:10} 第 4 轮的 87574 微秒是原始增量转储的冻结时间，不包含随后离线执行的 \id{crit merge} 耗时。
+
+\section{从采集到副本更新}
+\subsection{单轮周期任务的完整执行流}
+\Needspace{11\baselineskip}\begin{lstlisting}[style=pseudopy,caption={周期检查点的控制逻辑（源代码节选）},label={lst:11-1}]
+def checkpoint_once(self):
+    checkpoint = self.dump_snapshot(self.incremental_parent())
+    if self.policy.needs_merge(self.store, checkpoint.seq):
+        checkpoint = compact(self.store, self.tool, checkpoint.seq)
+    doomed = self.policy.doomed(self.store)
+    for seq in doomed:
+        self.store.remove(seq)
+    self.replicate(checkpoint, doomed)
+    return checkpoint
+\end{lstlisting}
+
+代码块~\ref{lst:11-1} 摘自 \id{ckptd} 周期调度器（完整核心实现见附录~\ref{app:ckptd}），清晰地串联起一轮检查点的四个步骤：
+\begin{enumerate}
+\item \textbf{选父层与采集提交（\id{dump_snapshot}）}：\id{incremental_parent()} 检查最新已提交记录的 PID 是否与当前目标 PID 相同，相同则以它为父层做增量转储，否则从全量重新开始（注：操作系统可能复用已退出进程的 PID，因此该判据仅适用于持续运行的单实例负载）。底层的 \id{CriuTool} 拼接 \id{criu dump -R --track-mem}（有父层时附加相对路径 \id{--prev-images-dir}），先输出到临时目录并用 \id{crit decode} 读取 \id{stats-dump} 统计信息；全部成功后才写入元数据并改名为正式目录，失败则直接丢弃临时目录。
+\item \textbf{按需离线合并（\id{compact}）}：如果新提交点的链长严格超过 $D$，调用 \id{crit merge} 生成独立的合并目录。存储层保留原有的序号、创建时间、PID 和原始转储统计，只把类型更新为 \id{merged}、父指针置空。替换旧目录时，先把原目录改名为退役目录（\id{retired}），再把新目录改名就位，最后删除退役目录。需要坦诚指出，这两次改名在文件系统里不是单个原子事务，若恰在两次改名之间断电崩溃，重启后需要手动检查退役与暂存目录恢复视图。
+\item \textbf{按闭包回收（\id{doomed} 与 \id{remove}）}：策略模块（附录~\ref{app:ckptd}）对最近 $K$ 项分别追溯到根并取并集得到 $H$，把其余目录 $G$ 按序号从大到小（先删子目录、再删父目录）依次移除；作为最后一道防线，\id{store.remove} 也会显式拒绝删除仍有直接子项引用的目录。
+\item \textbf{远端副本更新（\id{replicate}）}：若配置了远端备份机，先同步本轮最新目录，再清理远端过期目录。因为复制发生在本地提交之后，远端网络失败不会自动回滚本地状态。
+\end{enumerate}
+
+\subsection{恢复点选择与结构完整性校验}
+当需要执行恢复时，\id{store.is_restorable()} 会对候选检查点做静态结构检查：元数据中的父指针能否无环地追到根、链上每个目录里的 \id{parent} 符号链接是否真实指向声明的父目录、根节点是否确实没有 \id{parent} 链接。必须明确它的能力边界：\id{is_restorable()} 只检查“目录结构和链接不断裂”，\textbf{不会逐页校验内存字节，也不能提前保证目标机器的内核版本或共享库兼容}。
+
+选点函数 \id{select_checkpoint} 按序号从新到旧遍历：若用户指定了精确序号 \id{--seq} 或时间上界 \id{--before}，先按条件过滤，再返回第一个通过结构检查的记录。若找不到匹配项则直接报错退出——特别是当用户指定了一个已损坏的序号时，程序不会擅自静默回退到其他序号。
+
+\subsection{调度周期与故障恢复窗口}
+设用户配置的周期为 $I$，第 $n$ 轮从发起转储到远端复制全部结束的总耗时为 $T_n$。调度循环在每轮结束后只补睡 $\max(0, I - T_n)$，因此忽略微小调度抖动时，相邻两轮的起始间隔等于 $\max(I, T_n)$。这说明虽然离线合并发生在应用恢复运行之后、不会拉长本轮的冻结窗口，但如果合并耗时较长，依然可能推迟下一轮检查点的启动时间。此外，检查点的创建时间是在读完统计文件后打上的时间戳，略晚于内核冻结应用的真实瞬间；如果业务需要精确对应某笔交易，应在应用层额外维护提交序号。
+
+\subsection{失败窗口与可见性边界}
+表~\ref{tab:fail} 按控制流梳理了四个可能发生中断的位置及其影响。这份分析基于代码控制流推导，并非逐一拔电源测试的结果；即便单次 \id{rename} 在 POSIX 语义下对其他进程原子可见，若未对父目录执行 \id{fsync}，也不能承诺主机掉电后所有目录项均已落盘。
+
+\begin{table}[htbp]\centering\caption{操作失败时的可见状态与约束}\label{tab:fail}
+\small\begin{tabularx}{\linewidth}{@{}p{32mm}YY@{}}\toprule
+失败位置 & 已经可见的状态 & 处理边界 \\ \midrule
+采集或读取统计失败 & 尚未发布本轮正式目录 & 丢弃暂存，保留旧点 \\
+离线合并失败 & 原增量点已提交 & 本轮无法保证深度达标，不应继续回收 \\
+替换时两次改名之间 & 旧目录已移走，新目录尚未就位 & 需检查暂存和退役目录；没有跨操作事务 \\
+远端复制失败 & 本地已发布且可能已删除旧点 & 不能以本地提交作为远端成功的证明 \\ \bottomrule
+\end{tabularx}\end{table}
+
+\clearpage\section{多机迁移中的复用}
+除了单机周期备份，\id{ckptd} 的迁移模块还通过远端执行器支持把运行中的进程树迁移到另一台机器。本节从代码路径角度对比四种常见迁移模式（表~\ref{tab:12b}），与第~\ref{ch:eval}~章的独立离线转移（transfer）和在线页服务（page-server）实测相呼应。
+
+\begin{table}[htbp]\centering\caption{四种迁移方式的传输时序}\label{tab:12b}\small\begin{tabularx}{\linewidth}{@{}lY@{}}\toprule
+模式 & 运行期间与停机窗口内的工作 \\
+\midrule
+cold（冷迁移） & 直接暂停并全量转储，把整份镜像目录传到目标机再恢复；全部传输都在停机窗口内完成。 \\
+precopy（预拷贝） & 目标机逐轮启动 \id{page-server}；源机先在运行中多轮 \id{pre-dump} 经 socket 推页，最后短暂暂停做最终转储。 \\
+lazy（懒迁移） & 源机提供按需页服务，目标机先快速拉起进程，运行中触发缺页异常时再从源机拉取对应页（期间源机必须在线）。 \\
+checkpoint（检查点辅助） & 先把本地已有的历史检查点父链复制到目标机，再暂停源进程、只传送最后一轮增量，直接复用周期备份成果。 \\
+\bottomrule\end{tabularx}\end{table}
+
+预拷贝是否一定比冷迁移停机更短，取决于应用程序改写内存的速度：如果应用不断随机写同一大片内存，最后一轮依然会留下大量脏页，前面的预拷贝反而增加了总传输量。因此评估迁移效果时，必须把\textbf{最终冻结时间}、\textbf{累计传输量}和\textbf{服务恢复时间}拆开来汇报。
+
+\subsection{目标端何时才真正具备恢复条件？}
+不同迁移模式下，目标端依赖链的建立顺序各有讲究：
+\begin{itemize}
+\item \textbf{检查点辅助迁移}：若源端最新历史链为 $C_3 \to C_2 \to C_1$，准备阶段按从老到新（$C_1, C_2, C_3$）的顺序先把历史目录发到目标端。真正切换时，源端以 $C_3$ 为父层做最终转储 $C_4$，只有 $C_4$ 的采集、传输和目标恢复进入停机窗口。反之，如果目标端只拿到了 $C_3$ 却漏掉了 $C_2$，即便 $C_4$ 转储成功也无法恢复。
+\item \textbf{预拷贝（page-server）迁移}：页服务进程提前在目标目录监听端口，源端 CRIU 直接通过网络 socket 把内存页流推送给目标端落盘，源端本地不生成 \id{pages-*.img} 文件；下一轮引用上一轮时，目标端同步建立 \id{parent} 链接。最终转储阶段只需另行传输体积很小的进程树、寄存器和文件等非内存镜像。为了证明页数据确实走了 socket 直推而不是“先写源盘再拷贝”，第~\ref{ch:eval}~章会分别统计源端和目标端的页文件字节数。
+\end{itemize}
+
+最后，所有迁移方式都面临一个经典的分布式系统安全边界：\textbf{切换瞬间必须保证全网最多只有一个实例对外产生副作用}。本实验在最终转储时让源进程停留在暂停态（\id{--leave-stopped}），直到确认目标机恢复成功后再清理源端。但在真实生产网络中，一旦出现网络分区导致确认消息超时，源端并不能凭超时就断定目标端没起来；工程上通常需要借助带代次（epoch/fencing token）的外部租约来防止双活脑裂，本实验脚本未实现该分布式协议。
+
+\section{基于 GitHub Actions 的 openEuler RPM 自动化打包}
+为了使包含 \id{crit merge} 的实验分支与 \id{ckptd} 能够在目标 Linux 发行版上以标准软件包方式安装和复用，本文在仓库中构建了面向 openEuler 的持续集成打包流水线（完整工作流定义见附录~\ref{app:rpm}），将源码归档、编译、分包与产物发布全部纳入自动化流程\cite{lab}。
+
+\subsection{容器化构建与版本自动同步}
+工作流在 GitHub Actions 的 \id{openeuler/openeuler:24.03-lts-sp2} 官方容器镜像内执行，先通过 \id{dnf} 安装 \id{rpm-build}、\id{rpmdevtools}、\id{gcc}、\id{protobuf-c-devel}、\id{libnl3-devel}、\id{libcap-devel} 与 \id{python3-devel} 等编译依赖，并递归检出主仓库与 CRIU 子模块。流水线支持两类触发方式：
+\begin{itemize}
+\item \textbf{发布标签触发（\id{push tags: v*}）}：自动剥离标签前缀 \id{v}，将版本号同步写入 \id{criu.spec}、\id{ckptd.spec} 与 \id{pyproject.toml}，确保二进制 RPM、Python 元数据与 Git 标签三处版本严格一致；构建完成后自动把全部二进制包（\id{RPMS}）与源码包（\id{SRPMS}）附着到对应的 GitHub Release。
+\item \textbf{手动触发（\id{workflow_dispatch}）}：面向开发分支的验证构建，不创建外部 Release，而是将全部产出的 RPM 与 SRPM 上传为工作流构建产物（Workflow Artifact）供下载检验。
+\end{itemize}
+
+为遵循 RPM 打包的安全规范（避免以 \id{root} 身份执行 \id{rpmbuild} 导致打包脚本误改系统目录），流水线在容器内显式创建非特权用户 \id{builder}，将工作区属主移交后再降权执行构建。
+
+\subsection{源码归档策略与分包依赖设计}
+两类组件采用不同的源码归档与分包策略，既保证可复现性又明确运行时依赖边界：
+\begin{itemize}
+\item \textbf{CRIU 及其子包（\id{criu.spec}）}：通过 \id{git archive HEAD} 直接从 CRIU 子模块提交历史导出源码归档，天然隔离未提交改动与本地编译中间产物；支持 \id{x86_64}、\id{aarch64} 等主流架构，按职责拆分为六个子包——\id{criu}（主可执行文件与运行时动态库）、\id{criu-devel}（头文件与开发链接库）、\id{python3-criu}（Python 绑定 \id{pycriu}）、\id{crit}（包含本文新增 \id{merge} 子命令的镜像工具）、\id{criu-ns} 与 \id{criu-help}，其中 \id{crit} 严格锁定同版本的 \id{python3-criu} 依赖。
+\item \textbf{\id{ckptd} 周期管理程序（\id{ckptd.spec}）}：打包时排除 Python 字节码与测试缓存，通过 RPM 标准宏 \texttt{\%pyproject\_build} 与 \texttt{\%pyproject\_install} 构建为架构无关（\id{BuildArch: noarch}）安装包，安装可执行入口 \id{ckptd} 与 Python 库文件，并在规范中显式声明 \id{Requires: python3 criu crit}。在 openEuler 目标主机上安装对应包组后，无需手工配置源码编译环境即可直接运行周期检查点与离线合并功能。
+\end{itemize}
+
+\section{本章小结}
+本章把单点合并放进了完整的生命周期管理中：选点、合并与回收必须共享同一张依赖图，严格遵循“先提交新点 $\to$ 必要时离线合并替换 $\to$ 按依赖闭包回收旧目录”的顺序。只有把合并后的单个目录放到一个\textbf{完全没有祖先目录}的环境中实际执行恢复，才能真正证明依赖已经被彻底消除——下一章将用多组对照实验来检验这一点。
