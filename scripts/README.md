@@ -17,12 +17,13 @@ A working host kernel does not guarantee that the guest supports CRIU. Inspect t
 | --- | --- |
 | `CHECKPOINT_RESTORE`, `PROC_CHILDREN` | Process-tree enumeration and restoring specific PIDs |
 | `MEM_SOFT_DIRTY` | Tracking pages written between pre-copy rounds |
+| `CROSS_MEMORY_ATTACH` | `process_vm_readv` for the `predump-read` benchmark |
 | `KCMP` | Identifying shared kernel resources |
 | `UNIX_DIAG`, `INET_DIAG`, `INET_TCP_DIAG`, `INET_UDP_DIAG`, `NETLINK_DIAG` | Inspecting sockets |
 | `USERFAULTFD` | Demand paging for lazy restore; not required by the pre-copy demos |
 | `TRANSPARENT_HUGEPAGE` | Huge-page support; the migration launcher disables THP for the test workload |
 
-**Review [kata-kernel.sh](kata-kernel.sh) before running it.** It installs a kernel and configuration with `sudo` and replaces the system-wide runtime-rs `configuration.toml` override using the shipped QEMU template. Preserve any custom settings first. Existing guests keep their old kernel.
+**Review [kata-kernel.sh](kata-kernel.sh) before running it.** It checks the required options after `olddefconfig`, builds a kernel with the `-criu-cma` suffix, and installs the kernel and its config with `sudo`. It changes only the `kernel` entry in the system-wide runtime-rs override, using the shipped QEMU template if no override exists. New guests use the new kernel; running guests are unaffected. To roll back, point `kernel` to the previous image and recreate the guest.
 
 The script expects the static Kata layout, a matching `config-$VERSION-211`, the runtime-rs QEMU template, `curl`, `tar`, XZ, and Linux kernel build dependencies. The defaults target Linux 6.18.62. Set `KATA` to the installation prefix if needed. Use a separate build directory:
 

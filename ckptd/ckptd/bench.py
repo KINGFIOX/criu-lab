@@ -60,6 +60,10 @@ def measure(tool, spec, mechanism, workdir, pause):
     }
 
 
+def selected_mechanisms(args):
+    return [m for m in MECHANISMS if m.name != args.skip]
+
+
 def run_bench(args):
     tool = CriuTool(args.criu_src, args.log_level)
     spec = WorkloadSpec(args.binary, args.workers, args.mib, args.touches, args.status)
@@ -67,7 +71,7 @@ def run_bench(args):
     with open(args.out, "w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=FIELDS)
         writer.writeheader()
-        for mechanism in MECHANISMS:
+        for mechanism in selected_mechanisms(args):
             for repeat in range(args.repeat):
                 workdir = args.workdir / f"{mechanism.name}-{repeat}"
                 shutil.rmtree(workdir, ignore_errors=True)

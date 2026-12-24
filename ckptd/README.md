@@ -1,10 +1,14 @@
 # ckptd: periodic process checkpoints
 
+The [Kata E2E tests](tests/e2e/) run the CLI in disposable VMs. These tests require Python 3.12+ and an explicit `--e2e` flag.
+
 Run these commands from `ckptd/` with Python 3.8 or later. The unit tests use the standard library. Checkpoint operations need a [built CRIU tree](../README.md#build-and-test), a kernel that supports checkpoint/restore, and the Python dependencies for `crit` available to the interpreter running `ckptd`.
 
 ```sh
 python3 -m ckptd --help
-python3 -m unittest discover -s tests -v
+python3 -m pip install -e '.[test]'
+python3 -m pytest -q
+python3 -m pytest --e2e tests/e2e -v -rs
 ```
 
 ## Checkpoint and restore a process tree
@@ -48,6 +52,6 @@ Use the PID printed by `restore` to request two fresh reports as described in th
 - `merge --criu-src ../criu --root "$lab/store" --seq N` replaces that checkpoint with a standalone image. It does not rewrite every other checkpoint. The recorded dump statistics exclude merge time.
 - `run --replicate-to HOST --replica-root PATH` mirrors snapshots to a remote store. Use a dedicated destination and configure SSH and rsync first.
 - `migrate` supports `cold`, `precopy`, `lazy`, and `checkpoint`. It expects the `mpc` status protocol and a separately configured remote host. Unlike the Kata examples, it does not provision guests.
-- `bench` starts its own workers and writes CSV results for plain and compressed dumps, pre-dumps, and repeated snapshots. Use `python3 -m ckptd bench --help` for the required binary and output options.
+- `bench` starts its own workers and writes CSV results for plain and compressed dumps, pre-dumps, and repeated snapshots. Use `python3 -m ckptd bench --help` for the required binary and output options. All mechanisms run by default; `--skip predump-read` omits the read-based pre-dump on kernels without `process_vm_readv`.
 
 See [daemon.py](ckptd/daemon.py) for the snapshot loop, [policy.py](ckptd/policy.py) for retention, and [store.py](ckptd/store.py) for the on-disk layout.

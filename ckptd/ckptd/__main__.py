@@ -121,7 +121,10 @@ def build_parser():
     migrate.set_defaults(func=migrate_process)
 
     bench = commands.add_parser("bench", help="compare CRIU state saving mechanisms")
+    from .bench import MECHANISMS
     add_common(bench)
+    bench.add_argument("--skip", choices=[m.name for m in MECHANISMS],
+                       help="omit one unsupported benchmark mechanism")
     bench.add_argument("--binary", type=Path, required=True)
     bench.add_argument("--workers", type=int, default=4)
     bench.add_argument("--mib", type=int, default=256)

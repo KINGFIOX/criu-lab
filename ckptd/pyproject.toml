@@ -13,3 +13,11 @@ ckptd = "ckptd.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["ckptd*"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["e2e: run ckptd in disposable Kata guests (requires --e2e)"]
