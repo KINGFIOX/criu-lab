@@ -1,0 +1,143 @@
+/* highlight.js 浅色主题：与 deck 的纸色/墨色/结构色同一套变量 */
+.hljs {
+	color: var(--ink-2);
+	background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+	color: #8a919c;
+	font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-doctag,
+.hljs-type,
+.hljs-name,
+.hljs-strong {
+	color: var(--accent);
+	font-weight: 600;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-attribute,
+.hljs-meta .hljs-string {
+	color: #a2461a;
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-link,
+.hljs-selector-attr,
+.hljs-selector-pseudo {
+	color: #7a4f9c;
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-title.class_,
+.hljs-function .hljs-title {
+	color: #0b4f6c;
+	font-weight: 600;
+}
+
+.hljs-params {
+	color: var(--ink-2);
+}
+
+.hljs-built_in,
+.hljs-builtin-name {
+	color: #146b5a;
+}
+
+.hljs-meta {
+	color: var(--muted);
+}
+
+.hljs-deletion {
+	color: #a12b2b;
+}
+
+.hljs-emphasis {
+	font-style: italic;
+}
+
+/* 被 data-line-numbers 点名的行：整行淡橙底 + 左侧竖条 */
+.reveal pre code .highlight-line {
+	background: rgba(179, 84, 30, 0.12);
+	box-shadow: inset 3px 0 0 var(--hot);
+}
+
+/* 修复 Reveal.js 逐步高亮克隆 code.fragment 的定位与叠放 */
+.reveal pre.code {
+	position: relative;
+}
+
+.reveal pre.code code.hljs.fragment {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	box-sizing: border-box;
+	padding: inherit;
+	background: #fbfaf7;
+}
+
+.reveal pre.code code.hljs.fragment:not(.current-fragment) {
+	opacity: 0 !important;
+	pointer-events: none;
+}
+
+.reveal pre.code code.hljs.fragment.current-fragment {
+	opacity: 1 !important;
+}
+
+/* 防止主题全局 table 样式污染 Reveal.js 代码块行号表 */
+.reveal pre table.hljs-ln {
+	width: 100%;
+	margin: 0;
+	border: 0;
+	border-collapse: collapse;
+}
+
+.reveal pre table.hljs-ln tr {
+	transition: opacity 0.25s ease, background-color 0.25s ease;
+}
+
+.reveal pre table.hljs-ln td {
+	border: 0 !important;
+	padding: 1px 0 !important;
+	font-weight: 400 !important;
+	color: inherit !important;
+	background: transparent;
+	line-height: inherit;
+	vertical-align: top;
+}
+
+.reveal pre table.hljs-ln td.hljs-ln-numbers {
+	width: 1%;
+	white-space: nowrap;
+	text-align: right;
+	padding-right: 14px !important;
+	padding-left: 6px !important;
+	user-select: none;
+	opacity: 0.55;
+}
+
+.reveal pre table.hljs-ln td.hljs-ln-code {
+	padding-left: 4px !important;
+	padding-right: 8px !important;
+}
+
+.reveal pre code .hljs-ln-n {
+	color: var(--faint);
+	padding-right: 0;
+}
