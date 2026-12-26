@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>基于 CRIU 的增量检查点合并与进程状态恢复</title>
+		<link rel="stylesheet" href="dist/reset.css" />
+		<link rel="stylesheet" href="dist/reveal.css" />
+		<link rel="stylesheet" href="theme.css" />
+		<link rel="stylesheet" href="hljs-light.css" />
+	</head>
+	<body>
+		<div class="reveal">
+			<div class="slides">
+
+				<!-- ==================== 第 0 列 · 问题与定位 ==================== -->
+				<section>
+					<section>
+						<div class="cover">
+							<div class="meta-top">中国科学院大学 · 高级操作系统教程 · 课程报告</div>
+							<h1>基于 CRIU 的增量检查点合并<br /><span class="thin">与进程状态恢复</span></h1>
+							<div class="deck-sub">离线消除单点父链依赖（crit merge）与多保留点依赖闭包回收（ckptd）</div>
+							<div class="rule"></div>
+							<div class="who">
+								<b>报告人</b> 王靳 <span class="sep">|</span> 2026E8013282153 <span class="sep">|</span> 2026 年 12 月
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 25 秒 · 累计 0:25】</b></p>
+							<p>大家好，我今天报告的主题是《基于 CRIU 的增量检查点合并与进程状态恢复》。这篇工作基于 Linux 用户态进程检查点工具 CRIU，聚焦两个核心工程与系统问题：一是在不启动原程序的前提下，通过我实现的 <b>crit merge</b> 子命令离线消除增量检查点的父链依赖；二是通过周期管理程序 <b>ckptd</b>，在同时保留多个历史时间点时安全回收旧目录。整个汇报重点讲这两部分的设计与实现。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 0/1。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">01</span>问题提出与本文定位</div>
+							<h2 class="title">核心矛盾：用户按“时间点”保留，存储却维护“引用链”</h2>
+							<div class="flow compact">
+								<div class="box"><b>第 1 轮（全量）</b>保存全部内存页</div>
+								<div class="arw txt">← 引用</div>
+								<div class="box acc"><b>第 2 轮（增量）</b>仅存脏页 + parent</div>
+								<div class="arw txt">← 引用</div>
+								<div class="box acc"><b>第 3 轮（增量）</b>仅存脏页 + parent</div>
+								<div class="arw txt">策略</div>
+								<div class="box hot"><b>只留最近 2 点？</b>删第 1 轮会毁掉第 2 轮</div>
+							</div>
+							<div class="cols stretch g20" style="margin-top: 10px">
+								<div class="card">
+									<h3><span class="tag">工作一</span>crit merge（单点独立化）</h3>
+									<ul>
+										<li>CRIU 负责单次 dump/restore，不负责历史镜像整理</li>
+										<li>在 CRIT 中新增离线合并命令：<b>不运行原进程</b>，按叶层索引物化全部祖先页</li>
+										<li>目标：解除单点父链依赖，严格保证逐字节等价</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">工作二</span>ckptd（多点生命周期）</h3>
+									<ul>
+										<li>只合并最新点仍不能删除旧链——较早回滚点还在引用</li>
+										<li>将调度、链长控制、合并与回收收敛到同一张依赖图</li>
+										<li>目标：以所有保留点的<b>祖先并集</b>作为唯一最小回收边界</li>
+									</ul>
+								</div>
+							</div>
+							<div class="takeaway">
+								<b>一句话主线：</b>crit merge 解决“单个时间点如何脱离祖先目录”，ckptd 解决“保留多个时间点时哪些目录能安全删除”。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 55 秒 · 累计 1:20】</b></p>
+							<p>先看一个最直接的反例。为了避免每次保存检查点都把未修改的内存页重复写盘，增量检查点只记录自上一轮以来被改过的页，未改过的页通过引用指向历史目录，于是磁盘上形成一条链：第 3 轮指向第 2 轮，第 2 轮指向第 1 轮。</p>
+							<p>此时管理员提出“只保留最近两个可恢复时间点”，也就是第 2 轮和第 3 轮。如果按创建时间直接删掉第 1 轮，第 2 轮里没改过的页立刻失去数据源，检查点直接报废；反过来，就算把第 3 轮单独合并成独立目录，只要第 2 轮还要留着且指向第 1 轮，第 1 轮依然不能删。</p>
+							<p>这就是周期检查点管理的基本矛盾：用户按“时间点”思考保留和回滚，存储层维护的却是相互引用的目录集合。因此本文的两项核心工作分工很明确：crit merge 负责离线消除单个检查点的父链依赖；ckptd 负责基于依赖闭包管理多个保留点的生命周期。</p>
+							<p><b>操作提示：</b>按 <b>→</b> 进入第 1 列（1/0）。</p>
+						</aside>
+					</section>
+				</section>
+
+				<!-- ==================== 第 1 列 · CRIU 机制底座 ==================== -->
+				<section>
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 进程恢复语义</div>
+							<h2 class="title">进程恢复的最小语义：重建可观察状态与共享关系</h2>
+							<div class="cols c6040 g26">
+								<div>
+									<p style="margin-bottom: 10px">从一次阻塞的 <span class="m">read(3, buf, 1)</span>（空管道、写端仍打开）出发：恢复后第一件正确的事不是返回 0，而是<b>继续阻塞等待</b>。</p>
+									<table>
+										<thead>
+											<tr><th>状态层次</th><th>恢复必须满足的条件</th><th>镜像示例</th></tr>
+										</thead>
+										<tbody>
+											<tr><td>线程现场</td><td>RIP/RSP、通用寄存器、信号掩码与处置</td><td><span class="m">core</span></td></tr>
+											<tr><td>地址空间</td><td>VMA 范围、权限、后备文件与页字节</td><td><span class="m">mm / pagemap / pages</span></td></tr>
+											<tr><td>进程树</td><td>父子拓扑、PID/PGID/SID、共享关系</td><td><span class="m">pstree / ids</span></td></tr>
+											<tr><td>文件对象</td><td>fd 编号、打开文件描述共享、管道端点</td><td><span class="m">fdinfo / files / pipes</span></td></tr>
+										</tbody>
+									</table>
+								</div>
+								<div class="card hot">
+									<h3><span class="tag">关键边界</span>什么会变，什么不能变？</h3>
+									<ul>
+										<li><b>内核内部编号可变</b>：管道 inode 号从 <span class="m">pipe:[1171]</span> 变为 <span class="m">pipe:[1649]</span> 不影响语义</li>
+										<li><b>共享拓扑不能变</b>：父子进程共享同一打开文件描述（读写偏移）与管道两端</li>
+										<li><b>外部状态不随进程回滚</b>：磁盘外部共享库、客户端已收到的应答均在镜像之外</li>
+									</ul>
+								</div>
+							</div>
+							<div class="takeaway">
+								<b>通往合并的桥梁：</b>应用只在乎某虚拟地址恢复出的字节是否正确，而不在乎字节原本存在哪一轮历史文件里——这正是离线合并成立的前提。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 50 秒 · 累计 2:10】</b></p>
+							<p>在展开我的工作前，花一分钟交代 CRIU 的恢复语义边界。假设进程正阻塞在空管道的 read(3, buf, 1) 上、且写端还开着，恢复后正确行为是继续阻塞，而不是报错或返回 EOF。</p>
+							<p>因此 CRIU 必须保存四个层次：线程的寄存器与信号现场、虚拟地址空间与页内容、进程树拓扑与身份关系、以及文件描述符背后的打开文件描述共享关系。但这里有一条核心规律：应用依赖的是可观察语义和引用关系，不是内核内部编号——比如管道 inode 恢复后会变，但读写端配对不变。同样，应用只在乎每个虚拟地址上的字节内容是否正确，并不在乎它原本躺在哪一轮历史 pages 文件里，这就是我们可以离线重写镜像的前提。</p>
+							<p><b>操作提示：</b>CRIU 内部的 freeze/Compel/RPC/vmsplice/futex/restorer 细节（1/1–1/7）作为备查页跳过；直接按 <b>→</b> 跳至第 2 列（2/0）讲核心工作一 crit merge！</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 冻结与视角隔离 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">为何必须整树冻结并向目标进程注入 parasite？</h2>
+							<div class="cols stretch g20">
+								<div class="card">
+									<h3><span class="tag">Step 1</span>整树冻结（PTRACE_SEIZE）</h3>
+									<ul>
+										<li>父子进程共享管道时，逐个扫描若不暂停会产生跨时间点矛盾</li>
+										<li>用 <span class="m">PTRACE_SEIZE + INTERRUPT</span> 停住整棵树，<b>不注入 SIGSTOP</b></li>
+										<li>循环重扫直到不再出现新 fork/clone 出的任务</li>
+										<li><b>先</b>从外部读 <span class="m">/proc/&lt;pid&gt;/maps</span>，再注入代码，避免临时映射混入镜像</li>
+									</ul>
+								</div>
+								<div class="card hot">
+									<h3><span class="tag">Step 2</span>视角隔离：为何必须进目标内部？</h3>
+									<ul>
+										<li><span class="m">/proc</span> 与 <span class="m">ptrace</span> 只能拿到外部可见状态（VMA、fd、寄存器、pending 信号）</li>
+										<li>查询信号处置的 <span class="m">rt_sigaction</span> <b>没有目标 PID 参数</b>，只能查调用者自己</li>
+										<li>导出目标自身的 fd 与内存页，同样需要在目标上下文直接发起系统调用</li>
+										<li>Compel 借用目标进程的一条线程临时充当 parasite 命令循环</li>
+									</ul>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 50 秒】</b></p>
+							<p>这一页解释 CRIU dump 的两个前置设计：一是必须用 PTRACE_SEIZE 整树冻结且先读 VMA 再注入；二是因为系统调用的视角隔离（如 rt_sigaction 没有目标 PID 参数），必须借目标线程在它自己的地址空间里执行采集。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/2（远程系统调用伪代码），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 远程系统调用 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">远程系统调用：ptrace 写入 syscall + int3 桩指令</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<ul class="dense">
+										<li><b>现场隔离</b>：备份目标原寄存器与代码段指令字 <span class="m">saved</span></li>
+										<li><b>防误重启</b>：<span class="m">orig_rax = -1</span>，阻止内核重启被打断的旧调用</li>
+										<li><b>信号屏蔽</b>：屏蔽除 <span class="m">SIGTRAP</span> 外信号，防业务信号乱入</li>
+										<li><b>无痕恢复</b>：命中 <span class="m">int3</span> 取回 <span class="m">rax</span>，还原指令与掩码</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code dense"><code data-trim data-line-numbers="|2-4|5-7|8-10" class="language-python">
+def mc_syscall(ctl, nr, *args):
+    saved = ptrace_peektext(ctl.pid, ctl.syscall_ip)
+    ptrace_poketext(ctl.pid, ctl.syscall_ip, b"\x0f\x05\xcc")
+    orig_mask = ptrace_swap_sigmask(ctl.pid, ALL_SIGS &amp; ~SIGTRAP)
+    regs = copy(ctl.orig_regs)
+    regs.set_call(ctl.syscall_ip, nr, orig_rax=-1, args=args)
+    ptrace_setregs_and_cont(ctl.pid, regs)
+    assert waitpid_stop_sig(ctl.pid) == SIGTRAP
+    ret = ptrace_getregs(ctl.pid).rax
+    ptrace_restore(ctl.pid, orig_mask, ctl.syscall_ip, saved)
+    return ret
+									</code></pre>
+									<p class="codecaption">x86-64 跨进程远程系统调用（mini_compel · mc_syscall / run_stub）</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 55 秒】</b></p>
+							<p>这是远程系统调用的核心伪代码。目标线程已经被 ptrace 停住，控制器在目标代码段临时写入 syscall 加 int3 两条指令，填好 x86-64 系统调用寄存器并把 orig_rax 设为 -1 防止内核重做旧系统调用，同时屏蔽除 SIGTRAP 外的所有信号。放行后内核执行目标系统调用，随即撞上 int3 断点停回 ptrace，控制器从 rax 读出返回值并把代码段原指令还原。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/3（建立共享内存），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 跨进程共享内存 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">Compel 与 parasite 建立共享内存：memfd 双端映射</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<ul class="dense">
+										<li><b>为何需要共享区</b>：<span class="m">rt_sigaction</span> 等系统调用需写结构体到指针；控制器的栈地址在目标页表中无效</li>
+										<li><b>双端映射同一物理页</b>：目标调 <span class="m">memfd_create</span> 建匿名文件并 <span class="m">mmap</span>；控制器经 <span class="m">/proc/&lt;pid&gt;/fd/&lt;fd&gt;</span> 打开并 <span class="m">mmap</span>，虚拟基址不同但偏移一一对应</li>
+										<li><b>撤出防自毁</b>：执行 <span class="m">munmap</span> 的 <span class="m">syscall+int3</span> 桩必须留在目标原代码段，否则卸载后下条 <span class="m">int3</span> 立刻缺页崩溃</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|2-6|8-11|12-13" class="language-python">
+def setup_parasite_shm(ctl, size):
+    scratch = align16(ctl.orig_regs.rsp - 0x200)
+    ptrace_write_bytes(ctl.pid, scratch, b"parasite\0")
+    rfd = mc_syscall(ctl, SYS_memfd_create, scratch, 0)
+    ctl.remote_base = mc_syscall(
+        ctl, SYS_mmap, 0, size, PROT_RWX, MAP_SHARED, rfd, 0)
+
+    lfd = os.open(f"/proc/{ctl.pid}/fd/{rfd}", os.O_RDWR)
+    os.ftruncate(lfd, size)
+    ctl.local_base = mmap(0, size, PROT_RWX, MAP_SHARED, lfd, 0)
+    os.close(lfd)
+    mc_syscall(ctl, SYS_close, rfd)   # 映射建立后双方均可关闭 fd
+    write_pic_blob(ctl.local_base, PARASITE_PIE_BLOB)
+									</code></pre>
+									<p class="codecaption">借助 memfd_create 在控制器与目标进程间建立可执行的共享参数/代码区</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 55 秒】</b></p>
+							<p>光靠寄存器只能传回单个整数返回值，传结构体需要共享内存。控制器先让目标进程远程执行 memfd_create 并 mmap(MAP_SHARED)，随后控制器从自己这边打开 /proc/&lt;pid&gt;/fd/&lt;rfd&gt;，ftruncate 设好大小并 mmap 到本地。两边的虚拟基址可以完全不同，但偏移一致、指向同一块物理内存。随后把位置无关的 parasite 机器码写进共享区即可跳转执行；撤出时 munmap 的桩必须留在目标原有代码段，防止把自己正在跑的 int3 给卸载掉。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/4（RPC 通信），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · RPC 通信与传 fd <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">Compel 内部 RPC：Unix domain socket + 共享参数区</h2>
+							<div class="cols eqh g20">
+								<div>
+									<pre class="code dense"><code data-trim data-line-numbers="|2-6|7-12" class="language-python">
+# 控制器侧（dumper · Compel）
+def compel_rpc_call(ctl, cmd):
+    send_msg(ctl.sock, RpcReq(cmd=cmd))
+def compel_rpc_sync(ctl, cmd):
+    ack = recv_msg(ctl.sock)
+    assert ack.cmd == cmd and ack.err == 0
+def drain_fds(ctl, fds):
+    ctl.shared_args.fds = fds
+    compel_rpc_call(ctl, CMD_DRAIN_FDS)
+    out = recv_scm_rights(ctl.sock)
+    compel_rpc_sync(ctl, CMD_DRAIN_FDS)
+    return out
+									</code></pre>
+									<p class="codecaption">拆分 call / sync：发命令后、等应答前穿插 SCM_RIGHTS 收 fd</p>
+								</div>
+								<div>
+									<pre class="code dense"><code data-trim data-line-numbers="|5-8|9-11" class="language-python">
+# 目标进程侧（dumpee · parasite daemon 循环）
+def parasite_daemon_loop(sock, args):
+    while True:
+        req = recv_msg(sock)
+        if req.cmd == CMD_DUMP_SIGACTS:
+            err = query_all_sigactions(args)
+        elif req.cmd == CMD_DRAIN_FDS:
+            err = send_scm_rights(sock, args.fds)
+        elif req.cmd == CMD_FINI:
+            send_ack(sock, req.cmd, 0)
+            rt_sigreturn(saved_app_sigframe)
+        send_ack(sock, req.cmd, err)
+									</code></pre>
+									<p class="codecaption">单条被劫持线程循环响应命令，批量完成几十次系统调用</p>
+								</div>
+							</div>
+							<div class="takeaway" style="margin-top: 8px; padding: 10px 16px">
+								<b>为何不用 ptrace 逐个查？</b>启动 parasite 命令循环后，信号处置、fd 传递与页采集均经 socket + 共享内存批量完成，大幅降低上下文切换。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 55 秒】</b></p>
+							<p>这一页展示 Compel 与 parasite 的内部 RPC 协议。控制器把参数放进共享区 shared_args，通过 Unix domain socket 发送命令号；parasite 线程在目标进程内部执行完后回发 (cmd, err) 应答。注意左侧专门拆出了 compel_rpc_call 和 compel_rpc_sync 两个函数——因为像 DRAIN_FDS 这种命令，需要在发出命令之后、收取最终应答之前，先通过 socket 的 SCM_RIGHTS 辅助消息把目标进程的打开文件描述安装进 dumper 的 fd 表里。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/5（vmsplice + splice 页移动语义），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 零拷贝传页 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">vmsplice + splice：物理页引用的零拷贝移动语义</h2>
+							<div class="flow compact">
+								<div class="box"><b>目标虚拟页</b>dumpee 用户态 VMA</div>
+								<div class="arw txt">vmsplice(GIFT)</div>
+								<div class="box acc"><b>内核管道页缓冲</b>只移页引用，不拷字节</div>
+								<div class="arw txt">splice(MOVE)</div>
+								<div class="box hot"><b>pages-*.img / socket</b>直接落盘或推给 page-server</div>
+							</div>
+							<div class="cols eqh g20" style="margin-top: 8px">
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|3-6" class="language-python">
+# parasite 侧（目标进程上下文）
+def cmd_dump_pages(pipe_wr, iovs):
+    for batch in chunk(iovs, PIPE_MAX_IOV):
+        # SPLICE_F_GIFT：把用户页引用移交给内核管道
+        vmsplice(pipe_wr, batch,
+                 SPLICE_F_GIFT | SPLICE_F_NONBLOCK)
+									</code></pre>
+									<p class="codecaption">parasite 只负责把脏页地址向量送进管道写端</p>
+								</div>
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|3-5|6-8" class="language-python">
+# dumper 侧（CRIU 主进程）
+def dump_pages_to_image(ctl, dirty_spans, pages_fd, pagemap):
+    pipe_rd, pipe_wr = os.pipe()
+    send_scm_rights(ctl.sock, [pipe_wr])
+    compel_rpc_call(ctl, CMD_DUMP_PAGES, dirty_spans)
+    for span in dirty_spans:
+        splice(pipe_rd, None, pages_fd, None, span.len, SPLICE_F_MOVE)
+        pagemap.append(span.vaddr, span.nr_pages, PE_PRESENT)
+    compel_rpc_sync(ctl, CMD_DUMP_PAGES)
+									</code></pre>
+									<p class="codecaption">dumper 不经过用户态缓冲，直接将数据流导入 pages 文件并记索引</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 55 秒】</b></p>
+							<p>内存页往往有几十上百兆，如果经控制 socket 或用户态缓冲区来回拷贝会非常慢。CRIU 用 Linux 的 vmsplice 加 splice 实现零拷贝页移动：dumper 先建一条管道并经 SCM_RIGHTS 把写端交给 parasite；parasite 在目标进程内部调用 vmsplice 带 SPLICE_F_GIFT，直接把脏页对应的物理页引用移交给管道的内核缓冲队列；dumper 随后在读端调用 splice 带 SPLICE_F_MOVE，由内核把页直接送进 pages-*.img 或 page-server 的网络 socket，同时顺手把区间记录追加到 pagemap 索引里。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/6（coordinator + task futex 协同），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · 多进程恢复同步 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">coordinator + task 协同：基于共享内存的 futex 屏障</h2>
+							<div class="cols eqh g20">
+								<div>
+									<pre class="code dense"><code data-trim data-line-numbers="|2-4|6-10" class="language-python">
+# 共享内存 e：{start, nr_in_progress}
+def publish_stage(e, stage):
+    e.nr_in_progress.set(participants(stage))
+    e.start.set_and_wake(stage)
+
+def restore_finish_stage(e, stage):
+    if e.nr_in_progress.dec_and_fetch() == 0:
+        futex_wake_all(e.nr_in_progress)
+    while e.start.load() == stage:
+        futex_wait(e.start, expected=stage)
+									</code></pre>
+									<p class="codecaption">阶段发布与参与者等待（出错时 futex_abort_and_wake 广播中止）</p>
+								</div>
+								<div>
+									<pre class="code dense"><code data-trim data-line-numbers="|3-5|6-9" class="language-python">
+# 根任务在命名空间内推进早期阶段（cr-restore.c）
+def advance_root_task(entries):
+    wait_nr_in_progress_eq(entries, 1)    # 只剩自己防死锁
+    fini_restore_mntns()
+    publish_stage(entries, CR_STATE_PRE_RESTORER)
+    prepare_local_files_and_creds()
+    wait_nr_in_progress_eq(entries, 1)
+    remount_readonly_mounts()             # 建完文件再锁只读
+    publish_stage(entries, CR_STATE_RESTORE)
+									</code></pre>
+									<p class="codecaption">coordinator 负责外部协调，root task 在树内等计数降为 1 后切阶段</p>
+								</div>
+							</div>
+							<div class="takeaway" style="margin-top: 8px; padding: 10px 16px">
+								<b>两个并发要点：</b>① 先设 <span class="m">nr_in_progress</span> 再发布 <span class="m">start</span>，避免快任务扣减上一阶段计数；② <span class="m">futex_wait</span> 在内核原子比对 <span class="m">expected == stage</span>，杜绝“判完就睡”丢唤醒。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 60 秒】</b></p>
+							<p>多进程恢复最怕跑得快的进程提前切回应用代码，把还没建好的管道或挂载点暴露出来。CRIU 在共享内存 task_entries 里用两个原子整数（当前阶段 start 和剩余参与者数 nr_in_progress）构建 futex 屏障。发布新阶段必须先设剩余人数、再更新阶段号并唤醒；参与者做完本阶段后原子减一，再循环调用 futex_wait(start, expected=stage)——内核原子检查值未变才睡，彻底杜绝丢唤醒。另外在 FORKING 和 PRE_RESTORER 阶段，根任务自身也在参与者计数里，所以根任务等的是计数降为 1（只剩自己）就推进下一阶段，等所有子进程都准备好文件后再把只读挂载点锁死。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 看 1/7（restorer 状态机），或按 <b>→</b> 跳至 2/0。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">02</span>CRIU 机制底座 · restorer 状态机 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">restorer 状态机：安全岛重建与 rt_sigreturn 切回应用</h2>
+							<div class="flow compact" style="margin: 2px 0 8px">
+								<div class="box"><b>ROOT_TASK</b>建根与 ns</div>
+								<div class="arw">→</div>
+								<div class="box"><b>FORKING</b>按树 fork</div>
+								<div class="arw">→</div>
+								<div class="box"><b>PRE_RESTORER</b>文件与会话</div>
+								<div class="arw">→</div>
+								<div class="box acc"><b>RESTORE</b>安全岛映内存</div>
+								<div class="arw">→</div>
+								<div class="box hot"><b>SIGCHLD/CREDS</b>信号·凭据·返回</div>
+							</div>
+							<div class="cols c4060 g26" style="margin-top: 4px">
+								<div>
+									<ul class="dense">
+										<li><b>安全岛切换</b>：避开应用 VMA 映射 PIC <span class="m">restorer</span> 与临时栈，再卸载 CRIU 旧映射</li>
+										<li><b>口径切换</b>：进 <span class="m">RESTORE</span> 后参与者变为全部线程，由 coordinator 统一推进</li>
+										<li><b>原子交还</b>：栈上拼 <span class="m">rt_sigframe</span>，调 <span class="m">rt_sigreturn</span> 恢复全部寄存器与 RIP</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code xdense"><code data-trim data-line-numbers="|2-5|6-10|11" class="language-python">
+def __export_restore_task(args):
+    switch_to_restorer_stack(args.rst_stack)
+    unmap_old_criu_mappings(args.vmas)    # 清空 CRIU 自身映射
+    map_app_vmas_and_pages(args.pagemap)  # 映回应用页与 brk/TLS
+    spawn_other_threads(args.threads)     # clone3 恢复其余线程
+    restore_finish_stage(e, CR_STATE_RESTORE)
+    restore_sigactions_and_sigchld(args)
+    restore_finish_stage(e, CR_STATE_RESTORE_SIGCHLD)
+    restore_creds_and_timers(args)        # 最后降权防失权
+    restore_finish_stage(e, CR_STATE_RESTORE_CREDS)
+    sys_rt_sigreturn(args.app_sigframe)   # 不再返回，直跑应用
+									</code></pre>
+									<p class="codecaption">restorer PIE 主状态机（criu/pie/restorer.c · CR_STATE_*）</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若展开约 60 秒】</b></p>
+							<p>最后这一页把 CRIU 恢复的完整 CR_STATE 状态机串起来。前面 ROOT_TASK、FORKING、PRE_RESTORER 建好进程树、命名空间和文件描述符之后，每个进程跳进避开应用地址空间映射出来的 restorer 安全岛，执行 __export_restore_task：先 munmap 卸载掉 CRIU 自己的旧代码段和堆，再按 pagemap 和 pages 精确映回应用全部 VMA 与内存页、clone 出其余线程，跨过 CR_STATE_RESTORE 屏障；接着恢复信号处置跨过 SIGCHLD 屏障；最后一步才恢复普通用户权限凭据（防止过早降权导致前面系统调用失败）跨过 CREDS 屏障；最后在栈上构造好信号帧，一次 sys_rt_sigreturn 让内核把全部寄存器和 RIP 原子加载回 CPU，应用立刻从当初被冻结的那一条指令继续运行。</p>
+							<p><b>操作提示：</b>按 <b>→</b> 进入第 2 列（2/0）讲核心工作一 crit merge。</p>
+						</aside>
+					</section>
+				</section>
+
+				<!-- ==================== 第 2 列 · 核心工作一：crit merge ==================== -->
+				<section>
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 离线镜像合并</div>
+							<h2 class="title">增量镜像模型：soft-dirty 决定写，PE_PARENT 决定读</h2>
+							<div class="flow compact">
+								<div class="box"><b>转储后清零</b>清除 PTE soft-dirty 位</div>
+								<div class="arw">→</div>
+								<div class="box"><b>应用继续运行</b>写页/新映射置位 dirty</div>
+								<div class="arw">→</div>
+								<div class="box acc"><b>下一轮增量 dump</b>脏页写本地，未变写引用</div>
+								<div class="arw">→</div>
+								<div class="box hot"><b>离线 crit merge</b>只读磁盘索引，不需原进程</div>
+							</div>
+							<div class="cols stretch g20" style="margin-top: 10px">
+								<div class="card">
+									<h3><span class="tag">索引</span>pagemap-*.img（内存目录）</h3>
+									<ul>
+										<li>文件头记录本层数据文件编号 <span class="m">pages_id</span></li>
+										<li>条目描述虚拟地址半开区间 <span class="m">[l, r)</span>（页大小整数倍）与标志</li>
+										<li><span class="m">PE_PRESENT</span>：页字节存在本层 <span class="m">pages</span> 文件</li>
+										<li><span class="m">PE_PARENT</span>：本层无字节，需沿 <span class="m">parent</span> 链向上查找</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">载荷</span>pages-*.img（紧凑字节流）</h3>
+									<ul>
+										<li>按 <span class="m">pagemap</span> <b>原始文件顺序</b>紧密拼接所有 <span class="m">PE_PRESENT</span> 页</li>
+										<li><span class="m">PE_PARENT</span> 条目在本层 <span class="m">pages</span> 文件中<b>占 0 字节</b></li>
+										<li>合并只依赖磁盘上已写出的静态索引，原进程可以早已退出</li>
+									</ul>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 55 秒 · 累计 3:05】</b></p>
+							<p>现在进入本文的第一个核心工作：在 CRIU 镜像工具 CRIT 中实现的离线合并命令 crit merge。</p>
+							<p>先理清增量镜像的磁盘格式。Linux 页表里的 soft-dirty 位是在运行期辅助 CRIU 决定“这一轮哪些页需要写盘”；一旦写到磁盘上，决定读取方式的就变成了 pagemap 里的静态标志位。每个进程的内存分成两类文件：pagemap 是目录索引，记录一段段虚拟地址区间以及它是本层实存 PE_PRESENT 还是引用父层 PE_PARENT；pages 是纯字节仓库，只按 pagemap 原始出现顺序紧密拼接本层实存页，PE_PARENT 在本层不占任何字节。</p>
+							<p>正因为所有映射与父引用都已经静态落在磁盘上，crit merge 完全可以离线执行，不需要原进程继续运行，也不会占用应用的冻结窗口。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 2/1（四页三层构造示例）。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 离线镜像合并</div>
+							<h2 class="title">四页三层示例：虚拟页号 ≠ 文件偏移，跨层会拆区间</h2>
+							<table class="pgrid">
+								<thead>
+									<tr><th style="text-align:left;width:22%">镜像层</th><th>页 0</th><th>页 1</th><th>页 2</th><th>页 3</th><th style="text-align:left;width:32%">本层 pages-*.img 字节流</th></tr>
+								</thead>
+								<tbody>
+									<tr><td class="lbl">第一轮（C₂ · 根）</td><td class="p-local">A</td><td class="p-local">B</td><td class="p-local">C</td><td class="p-local">D</td><td class="stream">[A] [B] [C] [D]（4 页）</td></tr>
+									<tr><td class="lbl">第二轮（C₁ → C₂）</td><td class="p-parent">P</td><td class="p-local">E</td><td class="p-parent">P</td><td class="p-parent">P</td><td class="stream">[E]（仅 1 页）</td></tr>
+									<tr><td class="lbl">第三轮（C₀ → C₁）</td><td class="p-parent">P</td><td class="p-parent">P</td><td class="p-local">F</td><td class="p-parent">P</td><td class="stream">[F]（仅 1 页，位于偏移 0）</td></tr>
+									<tr><td class="lbl"><b>合并第三轮输出</b></td><td class="p-out">A</td><td class="p-out">E</td><td class="p-out">F</td><td class="p-out">D</td><td class="stream"><b>[A] [E] [F] [D]（独立 4 页）</b></td></tr>
+								</tbody>
+							</table>
+							<div class="cols stretch g20" style="margin-top: 8px">
+								<div class="card">
+									<h3><span class="tag">难点 1</span>虚拟页号不能算文件偏移</h3>
+									<p>第三轮的页 2 是第 3 个虚拟页，但因页 0、页 1 均为 <span class="m">P</span>（不占字节），<span class="m">F</span> 实际位于第三轮 <span class="m">pages</span> 文件的<b>第 0 字节</b>。</p>
+								</div>
+								<div class="card hot">
+									<h3><span class="tag">难点 2</span>跨层区间划分不一致</h3>
+									<p>第三轮的页 0、页 1 可合为一条 2 页父引用 <span class="m">[0, 2)</span>；但进入第二轮后被拆成 <span class="m">[0, 1)</span>（继续追到第一轮拿 A）与 <span class="m">[1, 2)</span>（本层拿 E）。</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 65 秒 · 累计 4:10】</b></p>
+							<p>用这个四页三层的例子可以一眼看清离线合并必须解决的两个难点。第一轮全量保存了 A、B、C、D 四个页；第二轮只改了页 1 变成 E，其余三页记作 P；第三轮只改了页 2 变成 F，其余三页记作 P。</p>
+							<p>看第一个难点：第三轮的页 2 虽然是第 3 个虚拟页，但因为前面两页都是父引用、在第三轮 pages 文件里不占空间，F 实际躺在文件偏移 0 的位置，所以绝对不能拿虚拟页号直接乘以 4096 算偏移。</p>
+							<p>再看第二个难点：第三轮里页 0 和页 1 都是 P，pagemap 会把它们合并成一条 2 页长的父引用区间 [0, 2)。但递归查到第二轮时，页 0 还是 P 要继续往第一轮追 A，页 1 却是第二轮本地实存的 E——一个连续区间在父层被劈成了两半。算法必须支持按任意交集拆分递归。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 2/2（偏移公式与核心递归算法）。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 核心算法</div>
+							<h2 class="title">先按原序算偏移再排序，按区间交集递归解析父链</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<div class="formula-box">
+										o<sub>j</sub>(a) = Σ<sub>k&lt;j</sub> p<sub>k</sub>L<sub>k</sub> + (a − l<sub>j</sub>)
+									</div>
+									<ul class="dense">
+										<li><b>顺序不能反</b>：必须先按 <span class="m">pagemap</span> 原始出现顺序累加实存字节 <span class="m">p<sub>k</sub>L<sub>k</sub></span> 算出偏移，<b>再</b>按虚拟地址 <span class="m">l<sub>j</sub></span> 排序供二分定位</li>
+										<li><b>每层独立编号</b>：递归只传 <span class="m">(addr, stop)</span>，父层按自己的 <span class="m">pages_id</span> 与偏移表寻址</li>
+										<li><b>交集推进</b>：每次取 <span class="m">stop = min(hi, end)</span>，不要求各层区间对齐，且 <span class="m">addr</span> 严格递增必终止</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|3-4|5-7|8-9|10-12" class="language-python">
+def _copy_resolved(levels, sources, d, addr, end, out):
+    while addr &lt; end:
+        lo, hi, flags, off = levels[d].locate(addr)
+        stop = min(hi, end)
+        if flags &amp; PE_PRESENT:
+            sources[d].seek(off + addr - lo)
+            copy_exact(sources[d], out, stop - addr)
+        elif flags &amp; PE_PARENT and d + 1 &lt; len(levels):
+            _copy_resolved(levels, sources, d + 1, addr, stop, out)
+        else:
+            raise CritTransformError("missing page data")
+        addr = stop
+									</code></pre>
+									<p class="codecaption">crit merge 核心解析路径（_PagemapLevel.locate 二分定位 + 跨层递归拷贝）</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 65 秒 · 累计 5:15】</b></p>
+							<p>针对这两个难点，我们的实现分两步。第一步是解析单层索引：在 _PagemapLevel 里，对文件顺序中第 j 条记录，它内部地址 a 对应的文件偏移等于前面所有本地实存条目长度之和加上 (a - l_j)。这里有一个极容易踩的坑：为了后面能用二分查找快速定位虚拟地址，我们要按起始地址排序；但必须先按原始文件顺序算完每条记录的文件偏移，再对内存里的索引排序，否则一旦打乱顺序，算出来的偏移全会错位。</p>
+							<p>第二步看右侧的 _copy_resolved 递归：给定待物化区间 [addr, end)，在当前层二分定位覆盖 addr 的条目 [lo, hi)，取交集终点 stop = min(hi, end)。如果本层实存，直接 seek 到精确偏移拷贝；如果是 PE_PARENT 且还有父层，就把 [addr, stop) 递归交给第 d+1 层；如果链断了或缺段，直接抛错失败，绝不静默补零。每次循环 addr 推进到 stop 严格递增，直到整段物化完毕。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 2/3（叶层驱动、属性保留与原子发布）。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 输出构造与安全发布</div>
+							<h2 class="title">叶层驱动构造：相邻合并不丢属性，异常不留半成品</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<ul class="dense">
+										<li><b>叶层驱动</b>：只遍历选中叶层 <span class="m">C₀</span> 的文件与索引；祖先曾映射但叶层已 <span class="m">munmap</span> 的地址绝不带入输出</li>
+										<li><b>相邻条目合并三约束</b>：地址首尾相接、<b>flags 完全一致</b>、合并页数不超 <span class="m">UINT32_MAX</span>（反例：标志 <span class="m">4, 6, 4</span> 强行并成 <span class="m">4</span> 会丢失 <span class="m">PE_LAZY</span>）</li>
+										<li><b>明确失败边界</b>：拒绝输出目录已存在、压缩链未先解压、循环父链、缺段及无本地数据的纯 lazy 页</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|1-3|4-6|7-8|9-11" class="language-python">
+staging = tempfile.mkdtemp(dir=os.path.dirname(output))
+try:
+    _copy_snapshot_files(chain[0], staging)  # 排除 parent/pagemap/pages
+    for name in sorted(os.listdir(chain[0])):
+        if _is_pagemap_image(name):
+            _merge_pagemap(chain, name, staging)
+    os.chmod(staging, stat.S_IMODE(os.stat(chain[0]).st_mode))
+    os.rename(staging, output)               # 同目录原子发布
+except BaseException:
+    shutil.rmtree(staging, ignore_errors=True)
+    raise
+									</code></pre>
+									<p class="codecaption">merge_cmd 暂存与原子发布路径（异常自动清理，不修改原输入链）</p>
+								</div>
+							</div>
+							<div class="takeaway">
+								<b>索引更短 ≠ 文件更小：</b>合并相邻同属性条目只压缩 <span class="m">pagemap</span> 索引项数，不改变已物化的 <span class="m">pages</span> 字节数与字节顺序。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 55 秒 · 累计 6:10】</b></p>
+							<p>单页解析完之后，怎么安全地构造和发布整个输出目录？这里有三条工程约束。</p>
+							<p>第一，严格以叶层驱动。如果第二轮映射过一段内存但第三轮已经 munmap 释放了，绝不能把祖先的地址并进来，祖先只回答叶层的父引用。第二，物化之后我们会合并相邻条目以压缩索引，但必须同时满足地址连续、flags 完全一致且页数不溢出——比如三个相邻页标志分别是 4、6、4，中间那页带有惰性属性，无条件合并就会丢失属性。第三，看右侧发布路径：所有重写都在同级临时目录 staging 里完成，刷盘同步权限后通过一次 os.rename 原子发布；遇到压缩链、循环父链、缺段等任何异常直接清理临时目录并报错，既不修改原链，也不留下半成品。</p>
+							<p><b>操作提示：</b>2/4 是正确性归纳证明与复杂度分析（备查页）；直接按 <b>→</b> 进入第 3 列（3/0）讲核心工作二 ckptd！</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 理论分析 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">命题 1：归纳证明逐字节等价，流式读写有界内存</h2>
+							<div class="cols stretch g20">
+								<div class="card">
+									<h3><span class="tag">命题 1</span>逐字节等价性（结构归纳）</h3>
+									<div class="formula-box" style="font-size: 16px">
+										R<sub>d</sub>(a) = B<sub>d</sub>[o<sub>j</sub>(a)]（实存） | R<sub>d+1</sub>(a)（父引用）
+									</div>
+									<ul>
+										<li>按地址 <span class="m">a</span> 到首次实存层的距离 <span class="m">k</span> 归纳：<span class="m">k=0</span> 由偏移公式唯一确定字节；<span class="m">k+1</span> 交给第 <span class="m">d+1</span> 层，距离减为 <span class="m">k</span></li>
+										<li>区间交集推进使 <span class="m">addr</span> 严格递增，子区间首尾相接、无重叠无遗漏</li>
+										<li>输出不再含任何 <span class="m">PE_PARENT</span>，相邻合并只改边界不改字节序</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">复杂度</span>时间上界与空间边界</h3>
+									<div class="formula-box" style="font-size: 16px">
+										O(Σ n<sub>d</sub> log n<sub>d</sub> + Q log n<sub>max</sub> + B)
+									</div>
+									<ul>
+										<li>三项分别对应：各层索引排序、跨层二分定位（<span class="m">Q ≤ DP</span>）、物化字节搬运 <span class="m">B</span></li>
+										<li><b>内存有界</b>：常驻索引数组、深度 ≤ D 递归栈与定长读写缓冲区，不把 <span class="m">pages</span> 整文件读入内存</li>
+										<li><b>磁盘峰值</b>：发布前输入链与临时输出并存，需预留双份峰值空间</li>
+									</ul>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若提问展开约 50 秒】</b></p>
+							<p>这一页给出 crit merge 的形式化保证。命题 1 按虚拟地址到首次实存层的跳数 k 做数学归纳，结合区间循环起点严格递增，证明输出中每个需物化地址上的字节严格等于 R_0(a)。复杂度由索引排序、二分定位和顺序 I/O 三部分构成；内存占用只和索引条目数成正比，不需要把大体积 pages 文件整个读入内存。</p>
+							<p><b>操作提示：</b>按 <b>→</b> 进入第 3 列（3/0）。</p>
+						</aside>
+					</section>
+				</section>
+
+				<!-- ==================== 第 3 列 · 核心工作二：ckptd ==================== -->
+				<section>
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">04</span>核心工作二 · ckptd 周期检查点管理</div>
+							<h2 class="title">单点独立还不够：周期管理必须回答三个系统问题</h2>
+							<div class="flow compact">
+								<div class="box"><b>问题 1 · 选父层</b>下一轮增量以谁为基线？</div>
+								<div class="arw">·</div>
+								<div class="box acc"><b>问题 2 · 安全回收</b>留最近 K 点，哪些旧目录能删？</div>
+								<div class="arw">·</div>
+								<div class="box hot"><b>问题 3 · 选点校验</b>故障后如何挑出完好恢复点？</div>
+							</div>
+							<div class="cols stretch g20" style="margin-top: 10px">
+								<div class="card">
+									<h3><span class="tag">职责分层</span>管理与采集解耦</h3>
+									<ul>
+										<li>Python 编写的 <span class="m">ckptd</span> 负责定时调度、元数据、链长控制、回收与选点</li>
+										<li>底层冻结、转储、合并、恢复继续复用 CRIU 与 <span class="m">crit merge</span></li>
+										<li>单调递增序号定位时间线，记录时间、PID、类型、父序号与统计</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">双表示一致性</span>元数据 vs 符号链接</h3>
+									<ul>
+										<li>管理端遍历 <span class="m">ckptd.json</span> 中的 <span class="m">parent</span> 序号；CRIU 恢复沿目录内 <span class="m">parent</span> 软链接读取</li>
+										<li>恢复前 <span class="m">is_restorable()</span> 校验：无环可追到根、每级软链接与元数据严格一致、根无父链接</li>
+										<li>两参数约束策略：保留窗口 <b>K</b>（<span class="m">--keep-last</span>）与最大链长 <b>D</b>（<span class="m">--max-depth</span>）</li>
+									</ul>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 50 秒 · 累计 7:00】</b></p>
+							<p>有了 crit merge，单个检查点已经能独立了。但在长期运行的服务里，单次命令还回答不了三个运维问题：下一轮增量以谁为父层？保留最近 K 个时间点时哪些旧目录能删？故障后怎么挑出一个结构完好的恢复点？</p>
+							<p>因此我设计实现了周期管理程序 ckptd，把调度、策略和回收放在 CRIU 之外，底层采集和合并继续调用 CRIU 与 crit merge。这里有一个关键的架构细节：管理端靠元数据里的 parent 序号算图，而 CRIU 恢复时靠目录里的 parent 符号链接找父目录。因此 ckptd 在选点恢复前会通过 is_restorable() 严格核对两者无环且一一对应；指定损坏序号时直接报错，绝不静默换成别的版本。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 3/1（依赖闭包回收与延迟回收示例）。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">04</span>核心工作二 · ckptd 依赖闭包回收</div>
+							<h2 class="title">命题 2：以所有保留点的祖先并集 H 作为唯一最小闭包</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<div class="formula-box">
+										H = ⋃<sub>v ∈ S<sub>K</sub></sub> A(v), &nbsp; G = V \ H
+									</div>
+									<ul class="dense">
+										<li><span class="m">S<sub>K</sub></span>：序号最大的至多 <span class="m">K</span> 个受保护恢复点</li>
+										<li><span class="m">A(v)</span>：从 <span class="m">v</span> 沿父指针追到根的全部目录</li>
+										<li><b>充分性</b>：删 <span class="m">G</span> 后任意 <span class="m">v ∈ S<sub>K</sub></span> 父链完好</li>
+										<li><b>必要性</b>：少留 <span class="m">H</span> 中任意一点 <span class="m">u</span>，必导致某保留点本身消失或父链断裂</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">延迟回收</span>K = 2, D = 3 的五轮演化</h3>
+									<p class="small" style="margin-bottom: 4px"><b>第 4 轮结束</b>（保护 S₂ = {3, 4}，必须保留 H = {1, 2, 3, 4}）：</p>
+									<div class="chain-row">
+										<div class="cnode anc">1<small>祖先</small></div>
+										<div class="carrow">←</div>
+										<div class="cnode anc">2<small>祖先</small></div>
+										<div class="carrow">←</div>
+										<div class="cnode keep">3<small>保留</small></div>
+										<div style="width: 14px"></div>
+										<div class="cnode keep">4<small>已合并</small></div>
+									</div>
+									<p class="small" style="margin: 10px 0 4px"><b>第 5 轮结束</b>（保护 S₂ = {4, 5}，保留 H = {4, 5}，安全删 3→2→1）：</p>
+									<div class="chain-row">
+										<div class="cnode dead">1<small>回收</small></div>
+										<div class="carrow" style="opacity:0.4">←</div>
+										<div class="cnode dead">2<small>回收</small></div>
+										<div class="carrow" style="opacity:0.4">←</div>
+										<div class="cnode dead">3<small>回收</small></div>
+										<div style="width: 14px"></div>
+										<div class="cnode keep">4<small>独立</small></div>
+										<div class="carrow">←</div>
+										<div class="cnode keep">5<small>保留</small></div>
+									</div>
+								</div>
+							</div>
+							<div class="takeaway">
+								<b>为何第 4 轮合并后还留着 4 个目录？</b>因为离线合并只切断了 4 的父链，没有改写 3→2→1；直到第 5 轮 3 滑出保留窗口，整条旧链才触发回收。
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 65 秒 · 累计 8:05】</b></p>
+							<p>这是 ckptd 最核心的回收规则。记 S_K 为要保护的最近 K 个检查点，A(v) 为 v 本身加它的全部祖先，那么必须保留的集合就是所有保留点祖先链的并集 H，允许安全删除的就是补集 G = V 减去 H。命题 2 证明：在不重写已有镜像的前提下，H 是保证 S_K 全部可恢复的唯一最小目录集合——删 G 绝对安全，而 H 里少留任何一个都会让至少一个保留点断链。</p>
+							<p>看右侧一个非常直观的“延迟回收”现象：设保留最近 2 个点、最大链长 3。到第 4 轮时，链长超过 3，ckptd 调用 crit merge 把 4 合并成了独立点。但此时磁盘上竟然还留着 1、2、3、4 四个目录——不是策略没生效，而是因为第 4 轮结束时最近 2 个保留点是 3 和 4，3 依然指向 2 和 1，所以 1 和 2 不能删。直到第 5 轮生成 5→4，3 滑出保留窗口，1、2、3 才一次性按子先于父的逆序被安全删除。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 进入 3/2（完整周期控制流与代码）。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">04</span>核心工作二 · ckptd 执行控制流</div>
+							<h2 class="title">单轮闭环：提交新点 → 按需合并替换 → 闭包回收 → 远端同步</h2>
+							<div class="cols c4060 g26">
+								<div>
+									<pre class="code tight"><code data-trim data-line-numbers="|2-3|4-5|6-8|9" class="language-python">
+def checkpoint_once(self):
+    parent = self.incremental_parent()
+    ckpt = self.dump_snapshot(parent)
+    if self.policy.needs_merge(self.store, ckpt.seq):
+        ckpt = compact(self.store, self.tool, ckpt.seq)
+    doomed = self.policy.doomed(self.store)
+    for seq in doomed:
+        self.store.remove(seq)
+    self.replicate(ckpt, doomed)
+    return ckpt
+									</code></pre>
+									<p class="codecaption">ckptd 周期调度核心（daemon.py · 单轮控制流）</p>
+								</div>
+								<div>
+									<ol class="dense">
+										<li><b>增量采集与暂存提交</b>：PID 一致才复用最新点为父层；<span class="m">dump -R --track-mem</span> 写临时目录，解析 <span class="m">stats-dump</span> 成功后原子改名提交</li>
+										<li><b>按需离线合并替换</b>：链长 &gt; D 时调 <span class="m">crit merge</span>；保留原序号与时间戳，原目录改名 <span class="m">retired</span> → 新目录就位 → 删旧目录</li>
+										<li><b>逆序安全回收</b>：<span class="m">doomed()</span> 返回 <span class="m">V \ H</span> 降序列表（先子后父），<span class="m">store.remove</span> 兜底拒绝删有直接子项的目录</li>
+										<li><b>周期与远端副本</b>：补睡 <span class="m">max(0, I − T<sub>n</sub>)</span>；离线合并不拉长冻结窗口，但可能推迟下一轮起始时刻</li>
+									</ol>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 60 秒 · 累计 9:05】</b></p>
+							<p>这一页是 ckptd 单轮调度的实际控制流，一共四步，顺序不能颠倒。</p>
+							<p>第一步先做增量采集：先写临时暂存目录，读完 CRIU 的 stats-dump 确认没出错再原子改名提交，失败就直接丢弃暂存。第二步判断链长是否严格超过 D，超过就离线调用 crit merge，保留原有序号、创建时间和原始统计，把目录替换为独立版本。第三步才用更新后的依赖图算回收集合 doomed，按序号从大到小先删子目录再删父目录，同时 store.remove 还会做最后一道防线检查，拒绝删除任何仍有直接子项的目录。第四步同步远端副本。整个过程里，离线合并放在冻结窗口之外，不会拖长应用停顿，但若合并耗时超过设定间隔，会顺延下一轮的启动。</p>
+							<p><b>操作提示：</b>按 <b>↓</b> 简讲 3/3（GitHub Workflow 自动化打 openEuler RPM 包，约 35s），或直接按 <b>→</b> 跳至第 4 列（4/0）收尾。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">04</span>工程交付 · openEuler RPM 自动化打包</div>
+							<h2 class="title">GitHub Actions：openEuler 容器一键打 RPM 与发布</h2>
+							<div class="flow compact" style="margin: 2px 0 8px">
+								<div class="box"><b>openEuler 24.03</b>容器装编译依赖</div>
+								<div class="arw">→</div>
+								<div class="box"><b>v* Tag 触发</b>同步三处版本</div>
+								<div class="arw">→</div>
+								<div class="box acc"><b>非 root 构建</b>builder 跑 rpmbuild</div>
+								<div class="arw">→</div>
+								<div class="box hot"><b>自动发布</b>Release / Artifact</div>
+							</div>
+							<div class="cols c4060 g26" style="margin-top: 6px">
+								<div>
+									<ul class="dense">
+										<li><b>CRIU 6 子包</b>：<span class="m">git archive HEAD</span> 导纯净源码，拆 <span class="m">criu</span>、<span class="m">criu-devel</span>、<span class="m">python3-criu</span>、<span class="m">crit</span>（含 <span class="m">merge</span>）、<span class="m">criu-ns</span>、<span class="m">criu-help</span></li>
+										<li><b>ckptd noarch 包</b>：<span class="m">%pyproject_build</span> 打包，声明 <span class="m">Requires: python3 criu crit</span></li>
+										<li><b>降权与双路发布</b>：建 <span class="m">builder</span> 用户降权构建；<span class="m">v*</span> 标签发 Release，手动触发传 Artifact</li>
+									</ul>
+								</div>
+								<div>
+									<pre class="code xdense"><code data-trim data-line-numbers="|1|4|6-8|9-10" class="language-yaml">
+on: { push: { tags: ['v*'] }, workflow_dispatch: {} }
+jobs:
+  rpm:
+    container: openeuler/openeuler:24.03-lts-sp2
+    steps:
+      - uses: actions/checkout@v4      # submodules: recursive
+      - run: sync_version "$GITHUB_REF_NAME"  # spec + pyproject
+      - run: useradd -m builder &amp;&amp; su builder -c "bash build.sh all"
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2  # 附着 RPMS &amp; SRPMS
+									</code></pre>
+									<p class="codecaption">GitHub Actions openEuler RPM 自动化打包流水线核心步骤</p>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【可选必讲 · 约 35 秒】</b></p>
+							<p>在工程交付层面，为了让我改过的 crit merge 和 ckptd 能在 openEuler 上开箱即用，我用 GitHub Actions 搭了一套自动化 RPM 打包流水线。工作流直接在 openEuler 24.03 LTS SP2 官方容器里运行：推 v* 标签时自动同步 criu.spec、ckptd.spec 和 pyproject.toml 的版本号，创建非特权用户 builder 降权跑 rpmbuild。其中 CRIU 通过 git archive 导出纯净源码拆出 6 个子包，ckptd 打成 noarch 包并显式声明依赖 python3、criu 和 crit。构建完成后，标签触发自动附着到 GitHub Release，手动触发则上传为 Workflow Artifact。</p>
+							<p><b>操作提示：</b>3/4 是故障窗口与迁移模式（备查页）；按 <b>→</b> 进入第 4 列（4/0）收尾。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">04</span>核心工作二 · 故障窗口与多机迁移 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">操作失败的可见性边界与四种跨机迁移路径</h2>
+							<div class="cols g26">
+								<div>
+									<p class="small" style="margin-bottom: 6px"><b>控制流故障窗口（诚实边界）</b></p>
+									<table>
+										<thead><tr><th>失败位置</th><th>可见状态与处理边界</th></tr></thead>
+										<tbody>
+											<tr><td>采集/解析失败</td><td>未发布正式目录；丢弃暂存，保留旧点</td></tr>
+											<tr><td>离线合并失败</td><td>原增量点已提交；中止回收，不降深度</td></tr>
+											<tr><td>两次改名之间</td><td>旧目录已移至 retired，新目录未就位；非单事务</td></tr>
+											<tr><td>远端复制失败</td><td>本地已提交且可能已回收；不代表远端成功</td></tr>
+										</tbody>
+									</table>
+								</div>
+								<div>
+									<p class="small" style="margin-bottom: 6px"><b>ckptd 迁移模块支持的四种时序</b></p>
+									<table>
+										<thead><tr><th>模式</th><th>运行期与停机窗口分工</th></tr></thead>
+										<tbody>
+											<tr><td><span class="m">cold</span></td><td>停机后全量 dump + 整目录传输 + 恢复</td></tr>
+											<tr><td><span class="m">precopy</span></td><td>目标起 page-server，多轮 pre-dump 推页</td></tr>
+											<tr><td><span class="m">lazy</span></td><td>目标先起，缺页时从源端按需拉页</td></tr>
+											<tr><td><span class="m">checkpoint</span></td><td>先按老→新传已有父链，停机只传最后增量</td></tr>
+										</tbody>
+									</table>
+								</div>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；若提问展开约 50 秒】</b></p>
+							<p>如果老师问到崩溃一致性和多机迁移，可以直接翻到这一页。左侧列出四个故障窗口——特别是合并替换时的两次 rename 不是单个原子事务，掉电后需检查 retired 和 staging 目录，这也是我们后续工作中提出带代次提交清单的原因。右侧对比了四种迁移路径，其中 checkpoint 辅助迁移可以直接复用 ckptd 已生成的历史父链，只把最后一轮增量放进停机窗口。</p>
+							<p><b>操作提示：</b>按 <b>→</b> 进入第 4 列（4/0）。</p>
+						</aside>
+					</section>
+				</section>
+
+				<!-- ==================== 第 4 列 · 总结与展望 ==================== -->
+				<section>
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">05</span>总结与结论</div>
+							<h2 class="title">三条核心结论：语义边界、单点等价与多点闭包的统一</h2>
+							<div class="cols stretch g20">
+								<div class="card">
+									<h3><span class="tag">结论 1</span>可观察语义边界</h3>
+									<ul>
+										<li>恢复关注可观察行为与对象共享拓扑，而非内核内部编号</li>
+										<li>“独立检查点”消除的是<b>历史镜像目录</b>依赖，不包含外部文件系统、共享库或外部客户端状态</li>
+									</ul>
+								</div>
+								<div class="card">
+									<h3><span class="tag">结论 2</span>单点离线等价</h3>
+									<ul>
+										<li><span class="m">crit merge</span> 以叶层为准，先原序算偏移再排序，跨层按交集递归解析</li>
+										<li>严格保留属性约束并原子发布，在暂停窗口之外完成独立化</li>
+									</ul>
+								</div>
+								<div class="card hot">
+									<h3><span class="tag">结论 3</span>多点依赖闭包</h3>
+									<ul>
+										<li>选点、合并与回收必须共用同一张依赖图</li>
+										<li>合并能否立即释放磁盘空间，取决于其他受保护点是否仍在引用旧链（延迟回收是闭包语义的必然结果）</li>
+									</ul>
+								</div>
+							</div>
+							<div class="takeaway">
+								<b>汇报结束，感谢各位老师和同学，欢迎提问！</b>
+							</div>
+						</div>
+						<aside class="notes">
+							<p><b>【必讲 · 约 50 秒 · 累计 9:55】</b></p>
+							<p>最后用三条结论收尾。第一，进程状态恢复的核心是重建可观察语义和对象共享关系，而不是照搬内核内部编号；离线合并消除的是对历史镜像目录的依赖，并不自动打包外部文件系统和共享库。第二，在单点层面，crit merge 通过先原序算偏移再排序、叶层驱动递归解析和原子发布，在应用暂停窗口之外实现了逐字节等价的镜像独立化。第三，在多点层面，ckptd 证明选点、合并与回收必须共享同一张依赖图，以所有受保护点的祖先并集作为最小保留闭包，这也解释了为什么合并后可能出现延迟回收。</p>
+							<p>我的汇报到此结束，感谢各位老师和同学，欢迎提问！</p>
+							<p><b>操作提示：</b>停在此页进入答疑；如被问及后续改进，按 <b>↓</b> 翻至 4/1。</p>
+						</aside>
+					</section>
+
+					<section>
+						<div class="pad">
+							<div class="kicker"><span class="idx">05</span>总结与展望 · 后续工作 <span class="skip-badge">备查 · 默认跳过</span></div>
+							<h2 class="title">已知边界与三个后续改进方向</h2>
+							<ol>
+								<li><b>崩溃一致的目录提交清单（Manifest）</b>：引入带单调代次的提交清单并配合目录 <span class="m">fsync</span>，解决合并替换两次 <span class="m">rename</span> 之间的掉电窗口，重启后自动恢复至已提交视图。</li>
+								<li><b>按边际收益触发的自适应合并策略</b>：对比固定链长阈值与按净空间收益触发的策略——扣除仍被其他保留点引用的祖先字节、重写代价与临时磁盘峰值。</li>
+								<li><b>独立于镜像之外的版本校验摘要</b>：在工作进程外部维护与检查点序号绑定的独立校验摘要，进一步区分“恢复出内部自洽状态”与“准确恢复到指定时刻的状态”。</li>
+							</ol>
+						</div>
+						<aside class="notes">
+							<p><b>【备查页 · 默认跳过（0s）；答疑被问“还有哪些不足/后续怎么改”时按 ↓ 翻出】</b></p>
+							<p>针对目前实现的局限，后续可以从三个方向推进：一是给存储目录引入带代次的提交清单，消除两次 rename 之间的掉电崩溃窗口；二是把固定最大链长升级为按边际空间收益触发合并，避免在旧链仍被引用时做无收益重写；三是在进程外部维护版本校验摘要，防止内存与自检期望同步回退到错误版本。</p>
+						</aside>
+					</section>
+				</section>
+
+			</div>
+		</div>
+
+		<script src="dist/reveal.js"></script>
+		<script src="dist/plugin/notes.js"></script>
+		<script src="dist/plugin/highlight.js"></script>
+		<script>
+			Reveal.initialize({
+				width: 1280,
+				height: 720,
+				margin: 0,
+				center: false,
+				hash: true,
+				slideNumber: "c/t",
+				controls: true,
+				progress: true,
+				transition: "slide",
+				backgroundTransition: "none",
+				plugins: [RevealNotes, RevealHighlight],
+			});
+		</script>
+	</body>
+</html>
