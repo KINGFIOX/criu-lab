@@ -1,177 +1,178 @@
 \chapter{增量检查点的离线合并}\label{ch:merge}
-\section{增量转储与镜像模型}
-\subsection{操作系统如何知道哪些内存页被改过？}
-在现代操作系统中，进程的虚拟地址空间并不是一整块连续的物理内存，而是按固定大小的\textbf{页（page）}来管理的（x86-64 上基本页大小为 4 KiB，即 4096 字节）。处理器和内核通过\textbf{页表（page table）}把每个虚拟页映射到对应的物理内存页。
+第~\ref{ch:criu}~章说明了 CRIU 如何借助增量转储生成由 \id{parent} 符号链接串联的检查点链。然而，当系统希望将链中的某个历史检查点单独迁出，或在达到链长上限时切断对祖先目录的依赖，就必须在不重启原应用的前提下，将该检查点离线改写为独立目录。本章形式化定义 CRIU 增量页镜像的索引与偏移模型，给出 CRIT 离线合并子命令 \id{crit merge} 的递归解析、输出构造与安全发布算法，并证明其逐字节等价性与复杂度上界。
 
-如果每次保存检查点都把进程占用的全部内存页写一遍磁盘，大量从未被改写的页就会反复写盘。为了只保存发生过变化的页，Linux 在页表项（PTE）中提供了一个名为 \textbf{soft-dirty} 的跟踪位\cite{soft}：
-\begin{enumerate}
-\item 完成一次转储后，CRIU 通过内核接口把目标进程所有页表项的 soft-dirty 位统一清零；
-\item 之后应用程序继续运行，只要它向某个虚拟页写入了哪怕 1 个字节，或者新建立了一段内存映射，内核就会自动把对应页表项的 soft-dirty 位置为 1（新建映射也被标为已变化，以免把同一虚拟地址上新分配的内存错当成以前的旧页\cite{soft}）；
-\item 下一轮增量转储时，CRIU 检查哪些页的 soft-dirty 为 1，只把这些“脏页”的字节写进本轮镜像，其余未变动的页只需记录一条“去上一轮目录找”的引用。
-\end{enumerate}
+\section{增量镜像的页索引与文件偏移模型}
+\subsection{最小实例：为什么虚拟页号不等于文件偏移？}
+在 CRIU 的增量镜像中，每个待转储的内存对象（包括进程地址空间 \id{pagemap-<pid>.img} 与匿名共享内存 \id{pagemap-shmem-<id>.img}）都由一份页索引文件与一份按顺序拼接实存页的二进制文件 \id{pages-<n>.img} 配对组成。索引文件首先包含一条头部记录（声明关联的 \id{pages_id}），随后是若干条区间记录 $e_0, e_1, \dots, e_{m-1}$，每条记录包含起始地址 \id{vaddr}（对进程地址空间为虚拟地址，对匿名共享内存为对象内偏移）、连续页数 \id{nr_pages} 以及属性标志位 \id{flags}（如 \id{PE_PRESENT} 或 \id{PE_PARENT}）。
 
-这里需要明确区分两个概念：\textbf{Linux 的 soft-dirty 位}是内核在进程运行时维护的硬件/页表标记，用来辅助 CRIU 在转储阶段“决定哪些页需要写”；而 \textbf{CRIU 镜像里的 \id{PE_PARENT} 标志}是写死在磁盘索引文件里的静态记录，用来告诉恢复或合并工具“去父目录读取该页”。正因为每一轮的页索引都已经落在磁盘上，离线合并阶段完全不需要根据当前进程的脏位去猜测历史内容——此时原进程甚至可以早已退出。
+初学者最容易犯的直觉错误，是把虚拟页号直接乘以页大小 $P$（x86-64 上为 $4096\text{\,B}$）当作 \id{pages} 文件内的字节偏移。考虑一个仅包含 4 个连续虚拟页（基址 \id{0x1000}、每页 $4\text{\,KiB}$）的极简增量镜像，其 \id{pagemap} 与 \id{pages} 对应关系如表~\ref{tab:min-pagemap}~所示。
 
-\subsection{虚拟地址与文件偏移：为什么不能直接按页号算位置？}
-在 CRIU 的磁盘镜像目录里，一个进程的内存被拆成两类文件保存：
-\begin{itemize}
-\item \textbf{页索引文件（\id{pagemap-*.img}）}：相当于内存的“目录”。文件头记录对应数据文件的编号 \id{pages_id}，后面跟着一条条区间记录，每条记录描述一段连续的虚拟地址半开区间 $[l, r)$（长度为页大小的整数倍），以及这段区间的属性标志（最核心的两个标志是 \id{PE_PRESENT} 表示字节存在本层，\id{PE_PARENT} 表示需要去父层查找）；
-\item \textbf{页数据文件（\id{pages-*.img}）}：相当于纯粹的“原始字节仓库”，只按顺序紧密拼接本层实存（\id{PE_PRESENT}）的页字节。\textbf{标记为 \id{PE_PARENT} 的页在本层 \id{pages} 文件里不占任何字节。}
-\end{itemize}
-
-对同一页索引文件，记 $C_0$ 为用户选中要合并的叶层（最新一层），$C_1$ 为它的父层，依次类推。本文讨论合法的未压缩输入：同一层内各条目的虚拟地址区间互不重叠，且沿父链追溯最终都能找到实存页；对于本身不含页数据的其他特殊条目，按叶层原有语义原样保留，不将其当作需要补零的父引用。
-
-下面通过一个构造好的四页三层例子（非实测计数），把增量存储和离线合并的过程彻底看透。假设进程只有 4 个连续的虚拟页（页 0 到页 3），表~\ref{tab:8} 列出每一轮的变化，图~\ref{fig:merge-4page} 画出跨层查找的路径。表中 \id{P} 表示 \id{PE_PARENT}（去上一层查同一虚拟地址），大写字母表示本层实存的页内容。
-
-\begin{table}[htbp]\centering\caption{四页示例中的父引用和本地数据}\label{tab:8}\small\begin{tabularx}{\linewidth}{@{}lccccY@{}}\toprule
-层 & 页 0 & 页 1 & 页 2 & 页 3 & 本层 pages 字节流 \\
+\begin{table}[htbp]
+\centering
+\caption{最小四页增量镜像中 \id{pagemap} 条目与 \id{pages} 文件偏移的对应关系}\label{tab:min-pagemap}
+\begin{tabularx}{\textwidth}{P{1.4cm}P{1.7cm}P{1.7cm}P{2.3cm}P{2.3cm}L}
+\toprule
+条目序号 & \id{vaddr} & \id{nr_pages} & \id{flags} & 本层文件偏移 & 物理页数据来源\\
 \midrule
-第一轮 & A & B & C & D & A B C D \\
-第二轮$\to$第一轮 & P & E & P & P & E \\
-第三轮$\to$第二轮 & P & P & F & P & F \\
-合并第三轮 & A & E & F & D & A E F D \\
-\bottomrule\end{tabularx}\end{table}
+$e_0$ & \id{0x1000} & 2 & \id{PE_PARENT} & 不占用本层字节 & 虚拟页 0--1 须回溯父目录读取\\
+$e_1$ & \id{0x3000} & 1 & \id{PE_PRESENT} & \id{0x0000}（第 0 字节） & 位于本层 \id{pages} 文件最开头 4\,KiB\\
+$e_2$ & \id{0x4000} & 1 & \id{PE_PARENT} & 不占用本层字节 & 虚拟页 3 须回溯父目录读取\\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-\begin{figure}[htbp]\centering
+可见，尽管虚拟页 2 对应的地址是 \id{0x3000}，但由于排在它之前的条目 $e_0$ 仅是父引用、不在本层 \id{pages} 文件中占任何字节，虚拟页 2 的实存字节恰恰位于本层 \id{pages} 文件的\textbf{第 0 字节}。
+
+更一般地，设某层目录 $d$ 的索引序列按原始磁盘存储顺序为 $(e_0, e_1, \dots, e_{m-1})$，记谓词 $\operatorname{in\_file}(e)$ 表示该条目是否在本层 \id{pages} 文件中实际占字节（在未压缩镜像中，恰对应 \id{PE_PRESENT} 置位；若仅设置了 \id{PE_LAZY}\footnote{\id{PE_LAZY} 是 CRIU 的按需延迟加载标志：当 \id{PE_LAZY} 置位且 \id{PE_PRESENT} 未置位时，页数据并未写入本层镜像，\id{crit merge} 显式拒绝此类条目；若 \id{PE_LAZY} 与 \id{PE_PRESENT} 同时置位，则本层磁盘确有对应实页，允许参与合并并计入偏移。} 而未设置 \id{PE_PRESENT}，则不占本层字节且无法离线物化）。那么，任意本地实存条目 $e_i$ 在本层 \id{pages} 文件中的起始字节偏移满足累加公式：
+\begin{equation}\label{eq:file-offset}
+\operatorname{off}(e_i) = P \cdot \sum_{\substack{0 \le j < i \\ \operatorname{in\_file}(e_j)}} e_j.\text{nr\_pages}.
+\end{equation}
+
+这里隐藏着一个至关重要的工程前提：\textbf{必须先严格按 \id{pagemap} 文件在磁盘上的原始记录顺序累加计算所有实存条目的 $\operatorname{off}(e_i)$，然后才能按虚拟地址 \id{vaddr} 排序建索引}。虽然 CRIU 正常转储时通常按虚拟地址升序写出条目，但文件偏移的定义本质上绑定于写出顺序而非虚拟地址顺序；一旦在计算偏移之前先按地址重排，只要输入存在非单调条目，所有后续实存页都会发生静默错位。
+
+\subsection{三层四页示例：跨层回溯与区间分裂}
+将上述模型扩展到多层增量链。图~\ref{fig:merge-4page}~展示了一个由 3 层目录、4 个连续虚拟页构成的经典示例：第 1 层为全量基线，包含 4 个实存页 \id{A, B, C, D}；第 2 层仅改写了页 1（\id{E}），其余三页为父引用 \id{P}；第 3 层仅改写了页 2（\id{F}），其余三页为父引用 \id{P}。
+
+\begin{figure}[htbp]
+\centering
 \begin{tikzpicture}[
-  cell/.style={draw=ink!70,minimum width=11mm,minimum height=6.2mm,font=\footnotesize\ttfamily,inner sep=1pt},
-  lbl/.style={font=\footnotesize,anchor=east},
-  arr/.style={-{Stealth[length=2mm]},thick,ink!75}
+  cell/.style={draw=ink!75,minimum width=1.05cm,minimum height=0.68cm,font=\footnotesize\ttfamily,align=center},
+  loc/.style={cell,fill=softgreen},
+  loc2/.style={cell,fill=softblue},
+  par/.style={cell,fill=softamber},
+  arr/.style={-{Stealth[length=1.8mm]},thick,ink!70}
 ]
-  % Layer 3 (leaf)
-  \node[lbl] at (-0.3, 2.2) {第三轮 ($C_0$)};
-  \node[cell,fill=softamber] (l3_0) at (0.55, 2.2) {P};
-  \node[cell,fill=softamber] (l3_1) at (1.65, 2.2) {P};
-  \node[cell,fill=softgreen] (l3_2) at (2.75, 2.2) {F};
-  \node[cell,fill=softamber] (l3_3) at (3.85, 2.2) {P};
-  \node[font=\footnotesize,anchor=west] at (4.65, 2.2) {\id{pages}: \id{[F]}（仅 1 页）};
+  % Layer 3
+  \node[font=\footnotesize\bfseries,anchor=east] at (-0.25, 2.0) {第 3 层（目标叶层）};
+  \node[par] (l3_0) at (0.55, 2.0) {P};
+  \node[par] (l3_1) at (1.65, 2.0) {P};
+  \node[loc2] (l3_2) at (2.75, 2.0) {F};
+  \node[par] (l3_3) at (3.85, 2.0) {P};
+  \node[font=\scriptsize,anchor=west,color=muted] at (4.55, 2.0) {\id{pages}: [F]（偏移 0）};
 
   % Layer 2
-  \node[lbl] at (-0.3, 1.1) {第二轮 ($C_1$)};
-  \node[cell,fill=softamber] (l2_0) at (0.55, 1.1) {P};
-  \node[cell,fill=softgreen] (l2_1) at (1.65, 1.1) {E};
-  \node[cell,fill=softamber] (l2_2) at (2.75, 1.1) {P};
-  \node[cell,fill=softamber] (l2_3) at (3.85, 1.1) {P};
-  \node[font=\footnotesize,anchor=west] at (4.65, 1.1) {\id{pages}: \id{[E]}（仅 1 页）};
+  \node[font=\footnotesize\bfseries,anchor=east] at (-0.25, 1.0) {第 2 层（父层）};
+  \node[par] (l2_0) at (0.55, 1.0) {P};
+  \node[loc] (l2_1) at (1.65, 1.0) {E};
+  \node[par] (l2_2) at (2.75, 1.0) {P};
+  \node[par] (l2_3) at (3.85, 1.0) {P};
+  \node[font=\scriptsize,anchor=west,color=muted] at (4.55, 1.0) {\id{pages}: [E]（偏移 0）};
 
   % Layer 1
-  \node[lbl] at (-0.3, 0.0) {第一轮 ($C_2$)};
-  \node[cell,fill=softblue] (l1_0) at (0.55, 0.0) {A};
-  \node[cell,fill=softblue] (l1_1) at (1.65, 0.0) {B};
-  \node[cell,fill=softblue] (l1_2) at (2.75, 0.0) {C};
-  \node[cell,fill=softblue] (l1_3) at (3.85, 0.0) {D};
-  \node[font=\footnotesize,anchor=west] at (4.65, 0.0) {\id{pages}: \id{[A][B][C][D]}（4 页）};
+  \node[font=\footnotesize\bfseries,anchor=east] at (-0.25, 0.0) {第 1 层（根层）};
+  \node[loc] (l1_0) at (0.55, 0.0) {A};
+  \node[loc] (l1_1) at (1.65, 0.0) {B};
+  \node[loc] (l1_2) at (2.75, 0.0) {C};
+  \node[loc] (l1_3) at (3.85, 0.0) {D};
+  \node[font=\scriptsize,anchor=west,color=muted] at (4.55, 0.0) {\id{pages}: [A, B, C, D]};
 
-  % Arrows showing resolution of C_0
+  % Arrows
   \draw[arr] (l3_0.south) -- (l2_0.north);
   \draw[arr] (l2_0.south) -- (l1_0.north);
   \draw[arr] (l3_1.south) -- (l2_1.north);
   \draw[arr] (l3_3.south) -- (l2_3.north);
   \draw[arr] (l2_3.south) -- (l1_3.north);
 
-  % Column headers
-  \node[font=\scriptsize\color{muted}] at (0.55, 2.75) {页 0};
-  \node[font=\scriptsize\color{muted}] at (1.65, 2.75) {页 1};
-  \node[font=\scriptsize\color{muted}] at (2.75, 2.75) {页 2};
-  \node[font=\scriptsize\color{muted}] at (3.85, 2.75) {页 3};
+  % Headers
+  \node[font=\scriptsize\color{muted}] at (0.55, 2.62) {页 0};
+  \node[font=\scriptsize\color{muted}] at (1.65, 2.62) {页 1};
+  \node[font=\scriptsize\color{muted}] at (2.75, 2.62) {页 2};
+  \node[font=\scriptsize\color{muted}] at (3.85, 2.62) {页 3};
 \end{tikzpicture}
-\caption{三层四页示例的跨层解析路径：浅绿/浅蓝为本层实存页，浅黄 \id{P} 为父引用}\label{fig:merge-4page}
+\caption{三层四页示例的跨层解析路径：浅蓝/浅绿为本层 \id{PE_PRESENT} 实存页，浅黄 \id{P} 为 \id{PE_PARENT} 父引用}\label{fig:merge-4page}
 \end{figure}
 
-观察图~\ref{fig:merge-4page} 中的两个关键事实：
+图~\ref{fig:merge-4page}~揭示了离线合并算法必须正确处理的两类核心结构现象：
+\begin{enumerate}
+\item \textbf{不同页的回溯深度各不相同}：还原第 3 层时，页 0 需经第 2 层追至第 1 层得到 \id{A}，页 1 在第 2 层即命中 \id{E}，页 2 在第 3 层本地已有 \id{F}，页 3 则再次追至第 1 层得到 \id{D}，最终独立页流为 \id{[A, E, F, D]}。
+\item \textbf{跨层区间分裂}：在第 3 层的 \id{pagemap} 中，页 0 与页 1 同为 \id{PE_PARENT}，因此通常合并为一条 2 页长的区间 $[0, 2)$；但沿父链进入第 2 层后，页 0 仍是 \id{PE_PARENT}，而页 1 已是本地实存的 \id{PE_PRESENT}——原本连续的查询区间被父层切分成了两半。
+\end{enumerate}
+
+\section{离线合并算法设计与安全发布}
+\subsection{按地址区间递归解析}
+设选定的目标检查点（叶层）沿 \id{parent} 符号链接向上追溯，形成有限无环的目录链 $d_0 \to d_1 \to \dots \to d_{L-1}$，其中 $d_0$ 为叶层、$d_{L-1}$ 为最旧祖先（通常是全量根层）。合并启动时，首先对每一层目录构建只读的层索引结构：对每个对象（包括所有进程的 \id{pagemap-<pid>.img} 与匿名共享内存的 \id{pagemap-shmem-<id>.img}），先按磁盘原始顺序依据式~\eqref{eq:file-offset}~计算每个实存条目的 $\operatorname{off}(e_i)$，再按起始地址 \id{vaddr} 排序以支持二分查找。同时在追溯父链时记录已访问的规范化目录路径集合，一旦发现循环引用或悬空父链，立即报错中止。
+
+对于叶层某条索引所请求的半开虚拟地址区间 $[l, r)$（长度 $r - l$ 为页大小 $P$ 的正整数倍），定义递归解析过程 $\operatorname{Resolve}(k, [l, r))$（当前处于第 $k$ 层目录）：
+\begin{enumerate}
+\item 在第 $k$ 层对应对象的有序区间表中，通过二分查找定位覆盖游标 $c$（初值 $c = l$）的条目 $e$；若不存在覆盖 $c$ 的条目，则表明祖先链缺失数据，报错中止。
+\item 令子区间右端 $u = \min(r, e.\text{end})$，其中 $e.\text{end} = e.\text{vaddr} + e.\text{nr\_pages} \cdot P$。
+\item 按条目 $e$ 的属性分类处理：
+  \begin{itemize}
+  \item 若 $e$ 为本层实存（\id{PE_PRESENT} 置位）：直接从第 $k$ 层的 \id{pages} 文件中偏移 $\operatorname{off}(e) + (c - e.\text{vaddr})$ 处连续读取 $u - c$ 字节，顺序追加写入目标输出 \id{pages} 文件；
+  \item 若 $e$ 为父引用（含 \id{PE_PARENT}）：若已到达最顶层仍无父目录（$k + 1 \ge L$），则父链断裂，报错中止；否则递归调用 $\operatorname{Resolve}(k + 1, [c, u))$；
+  \item 若 $e$ 既无 \id{PE_PRESENT} 又无 \id{PE_PARENT}（含建索引阶段即拒绝的压缩条目、\id{PE_PAYLOAD_ALIGNED}\footnote{\id{PE_PAYLOAD_ALIGNED}（标志值 \id{0x8}）是 CRIU \id{pagemap} 的载荷对齐标志，表示该条目在 \id{pages-*.img} 中的实际页字节前插入了填充字节以对齐宿主页边界，需要特殊的填充跳过逻辑。} 或无本地实页的 \id{PE_LAZY}），立即报错中止，避免静默产出残缺镜像。
+  \end{itemize}
+\item 将游标推进至 $c \leftarrow u$，重复步骤 1--3 直至 $c = r$。
+\end{enumerate}
+
+该区间递归过程与叶层请求严格同步：所有字节都按叶层虚拟地址区间的先后顺序流式写入输出 \id{pages} 文件，内存占用仅与各层元数据索引大小成正比，而无需把整个进程镜像一次性载入内存（完整自包含伪代码见附录~\ref{app:merge-algo}）。
+
+\subsection{叶层权威驱动与相邻区间合并四条件}
+离线合并严格遵循\textbf{叶层权威（leaf-driven）}原则：
 \begin{itemize}
-\item \textbf{不同页的回溯深度不同}：要还原第三轮的完整内存，页 0 必须从第三轮经第二轮一直查到第一轮才拿到 A；页 1 在第二轮就停下来拿到 E；页 2 在第三轮本地就有 F；页 3 同样要追到第一轮拿到 D。
-\item \textbf{虚拟页号不等于文件偏移}：第三轮的页 2 是第 3 个虚拟页（索引号 2），但因为前面的页 0 和页 1 都是父引用、不占本层字节，页 2 的数据 \id{F} 实际上躺在第三轮 \id{pages} 文件的\textbf{第 0 字节（文件开头）}。因此绝对不能拿虚拟页号乘以 4096 去算文件偏移。
+\item \textbf{对象集合以叶层为准}：只合并叶层 $d_0$ 中存在的 \id{pagemap-<pid>.img} 与 \id{pagemap-shmem-<id>.img}。若祖先目录中存在已退出进程的旧 \id{pagemap} 或叶层已经 \id{munmap} 释放的旧虚拟地址区间，合并过程自动忽略它们，不会将已销毁状态重新带回独立镜像。
+\item \textbf{非内存元数据直接继承叶层}：诸如 \id{pstree.img}、\id{core-*.img}、\id{mm-*.img}、\id{files.img} 等非内存文件已经完整刻画了叶层时刻的进程树与内核对象，直接从 $d_0$ 复制到输出目录；唯独不复制旧的 \id{parent} 符号链接、旧 \id{pagemap-*.img} 和旧 \id{pages-*.img}。
+\item \textbf{相邻区间合并的四项必要条件}：将叶层条目中的 \id{PE_PARENT} 清除并置为 \id{PE_PRESENT} 后，当且仅当新输出条目 $e_{\text{new}}$ 与输出表末尾已有条目 $e_{\text{prev}}$ 同时满足以下四项条件时，才将其合并为单条区间：
+  \begin{enumerate}
+  \item 二者均已物化为本地实存（\id{PE_PRESENT} 置位）；
+  \item 清除 \id{PE_PARENT} 并置位 \id{PE_PRESENT} 后，两条记录的完整 \id{flags} 完全相等（确保诸如 \id{PE_LAZY} 等其余属性位一致，避免把带延迟加载属性与普通实存区间混并）；
+  \item 地址严格紧邻：$e_{\text{prev}}.\text{vaddr} + e_{\text{prev}}.\text{nr\_pages} \cdot P = e_{\text{new}}.\text{vaddr}$；
+  \item 合并后的累计页数不超过 32 位无符号整数上限（$e_{\text{prev}}.\text{nr\_pages} + e_{\text{new}}.\text{nr\_pages} \le \text{UINT32\_MAX}$），防止 \id{nr_pages} 与 \id{compat_nr_pages}\footnote{\id{compat_nr_pages} 是 CRIU \id{pagemap} 条目中保留的 32 位旧版兼容页数字段；新版格式另增 64 位 \id{nr_pages} 字段，为兼容旧工具解析仍须同步写入 32 位上限内的页数。} 发生溢出。
+  \end{enumerate}
 \end{itemize}
 
-\subsection{按地址区间递归解析父引用}
-在实现上，一段连续的父引用可能在父层被拆成多个不同属性的区间。例如在第三轮里，页 0 和页 1 都是 \id{P}，所以第三轮的 \id{pagemap} 可以把它们合并成一条 2 页长的父引用区间 $[0, 2)$。但走到第二轮时，页 0 还是 \id{P}、页 1 却是本地实存的 E——第二轮把这个 2 页区间拆成了两半。
+合并相邻区间可消除因跨层分裂带来的索引碎片。例如在图~\ref{fig:merge-4page}~的三层四页示例中，叶层原有的 3 条区间（页 0--1 为 \id{PE_PARENT}、页 2 为 \id{PE_PRESENT}、页 3 为 \id{PE_PARENT}）经物化与合并后，最终坍缩为仅 1 条 4 页长的 \id{PE_PRESENT} 区间。
 
-为了处理这种“跨层分段不一致”的情况，本文在 CRIT 的合并实现中（完整源码见附录~\ref{app:crit-merge}）定义了 \id{_PagemapLevel}：先从本层 \id{pagemap} 文件头读出 \id{pages_id} 以定位对应的 \id{pages} 文件，再按原条目顺序累计本地实存字节、算出每段的文件偏移，最后按虚拟地址排序以便二分查找。跨层解析函数 \id{_copy_resolved} 的核心逻辑如下：
-
-\Needspace{12\baselineskip}\begin{lstlisting}[style=pseudopy,caption={跨层解析单个地址区间（伪代码）},label={lst:8-1}]
-while addr < end:
-    lo, hi, flags, off = levels[d].locate(addr)
-    stop = min(hi, end)
-    if flags & PE_PRESENT:
-        copy_exact(d, off + addr - lo, stop - addr)
-    elif flags & PE_PARENT and has_parent(d):
-        resolve(d + 1, addr, stop)
-    else:
-        fail_missing_data()
-    addr = stop
-\end{lstlisting}
-
-用代码块~\ref{lst:8-1} 走一遍刚才的 $[0, 2)$ 区间就会非常清楚：
+\subsection{安全发布与崩溃一致性边界}
+为了防止合并中途因磁盘满、父链损坏或进程被信号中断而在目标位置留下半成品目录，\id{crit merge} 采用\textbf{暂存目录（staging directory）+ 原子改名}的发布流程：
 \begin{enumerate}
-\item 请求在第二轮解析 $[0, 2)$，初始 \id{addr = 0, end = 2}。
-\item 第一次循环，二分定位到第二轮覆盖 0 的条目是 $[0, 1)$（标志 \id{PE_PARENT}），于是 \id{stop = min(1, 2) = 1}，递归去第一轮解析 $[0, 1)$，从第一轮拷出 A；随后 \id{addr} 推进到 1。
-\item 第二次循环，二分定位到第二轮覆盖 1 的条目是 $[1, 2)$（标志 \id{PE_PRESENT}），\id{stop = min(2, 2) = 2}，直接从第二轮 \id{pages} 拷出 E；\id{addr} 推进到 2，循环结束。
+\item 若目标输出路径已存在，先拒绝覆盖（除非调用方采用替换流程）；在输出路径同文件系统的父目录下创建唯一临时暂存目录；
+\item 在暂存目录内完成全部非内存文件复制、全部 \id{pagemap}/\id{pages} 合并写入以及目录权限设置；任一步骤出错立即删除暂存目录并原样保留输入父链；
+\item 全部写入成功后，调用同一文件系统内的 \id{rename(2)} 将暂存目录发布到最终目标路径。
 \end{enumerate}
-每次迭代只处理“当前所查区间”与“本层命中条目”的交集，到达交集末尾再重新定位下一段。这样既不会漏掉 E，也不要求各层按相同方式划分区间。
 
-\section{偏移计算与输出构造}
-\subsection{先算偏移，再按地址排序}
-在解析单层索引时，设 $e_j$ 是该层 \id{pagemap} 文件中\textbf{按原始文件顺序}出现的第 $j$ 个条目，$[l_j, r_j)$ 是它的虚拟地址范围，$L_j = r_j - l_j$ 是字节长度，$p_j \in \{0, 1\}$ 指示该条目是否本地实存（即是否带有 \id{PE_PRESENT}）。那么，在该实存条目内部，虚拟地址 $a$ 对应的 \id{pages} 文件字节偏移为：
-\begin{equation}\label{eq:offset}
- o_j(a)=\sum_{k<j}p_k L_k+(a-l_j),\qquad l_j\leq a<r_j.
-\end{equation}
-
-这里有一个非常容易写错的细节：式~\eqref{eq:offset} 中的求和顺序（$k < j$）必须严格按照\textbf{索引文件里的原始先后顺序}，因为 \id{pages-*.img} 是当初转储时按这个顺序一页页写进去的。为了支持快速的二分查找，\id{_PagemapLevel} 需要按虚拟地址 $l_j$ 对条目排序；但\textbf{必须先按原始顺序算出每条记录的起始偏移，再对内存里的索引表排序}，否则排序一旦打乱了原始次序，算出来的文件偏移就会全部错位。同样，当递归进入父层时，只传递虚拟地址范围 \id{(addr, stop)}，父层用自己的 \id{pages_id} 和偏移表定位数据，不假设各层的页文件编号相同。
-
-\subsection{叶层驱动的输出与安全发布}
-如果进程在第二轮曾经映射过一段内存，但在第三轮之前已经用 \id{munmap} 释放了它，那么第三轮的 \id{pagemap} 里就不会再有这段地址。离线合并必须\textbf{严格以选中叶层 $C_0$ 为准}：只遍历叶层已有的非内存文件和 \id{pagemap} 条目，祖先层只能作为“字节数据源”回答父引用，绝不能把叶层已经释放的旧映射重新塞回输出里\cite{src}。
-
-\Needspace{8\baselineskip}\begin{lstlisting}[style=pseudopy,caption={镜像的暂存与发布（源代码节选）},label={lst:9-1}]
-_copy_snapshot_files(chain[0], staging)
-for name in sorted(os.listdir(chain[0])):
-    if _is_pagemap_image(name):
-        _merge_pagemap(chain, name, staging)
-os.chmod(staging, stat.S_IMODE(os.stat(chain[0]).st_mode))
-os.rename(staging, output)
-\end{lstlisting}
-
-代码块~\ref{lst:9-1} 是 \id{merge_cmd} 的核心发布流程：
-\begin{enumerate}
-\item 复制叶层目录中除 \id{parent} 符号链接、待重写 \id{pagemap} 和 \id{pages} 之外的全部普通镜像文件（如 \id{core}、\id{pstree}、\id{fdinfo} 等）到同级临时暂存目录 \id{staging}；
-\item 对叶层的每一个 \id{pagemap} 文件调用 \id{_merge_pagemap}：解析全部父引用，把解析后的条目清除 \id{PE_PARENT}、置位 \id{PE_PRESENT}，保留其他适用标志，并按输出顺序连续写入新的 \id{pages} 文件；
-\item 同步目录权限后，通过一次 \id{os.rename(staging, output)} 把暂存目录原子改名为目标输出目录。如果中途遇到任何异常（例如压缩链未先解压、父层缺段、父链成环、或遇到不含本地数据的纯 lazy 页），命令直接报错并清理临时目录，绝不留下半成品，也绝不凭空补零掩盖错误。
-\end{enumerate}
-此外，输出目录必须事先不存在；整个合并过程既不需要源进程运行，也不会修改输入链中的任何历史目录。
-
-\subsection{相邻区间合并的约束}
-把父引用全部物化成本地实存之后，原本分散的若干相邻小区间可能会首尾相接。是否可以把它们合并成一条更长的 \id{pagemap} 条目？答案是：\textbf{必须满足三个条件才能合并}——前一段的结束地址恰好等于后一段的起始地址、两段的标志位完全相同、且合并后的总页数不超过兼容字段所能表示的上限。
-
-举一个具体的反例：假设有三个相邻的单页实存条目，它们的标志位依次是 4（普通实存）、6（实存且带惰性加载属性 \id{PE_LAZY}）、4（普通实存）。三页在 \id{pages} 文件里都有字节，但如果无条件把它们并成一条标志为 4 的 3 页条目，中间那页的惰性加载属性就会丢失。因此程序严格检查标志完全一致才扩展前一条记录。还需要强调：合并相邻条目只会减少 \id{pagemap} 里的索引记录数量，\textbf{不会减少 \id{pages} 文件里的实际页字节数}——索引更紧凑与数据文件更小是两件不同的事。
+需要界定这一机制的边界：当输出为全新目录时，单次同文件系统 \id{rename} 保证了\textbf{目录级的原子可见性}——外部观察者要么看到目录不存在，要么看到完整独立镜像；但若采用“先将旧目录改名为备份、再将暂存目录改名为正式名”（第~\ref{ch:store}~章原地替换场景），两次 \id{rename} 之间仍存在极短的进程崩溃窗口；此外，若未对每个输出文件及父目录显式执行 \id{fsync(2)}（将文件数据及父目录项变更强制刷入持久化存储介质），断电级别的存储崩溃一致性亦不能仅靠 \id{rename} 自动保证。第~\ref{ch:store}~章与第~\ref{ch:end}~章将进一步讨论这一工程边界。
 
 \section{正确性与复杂度分析}
-\subsection{单地址解析的终止性与逐字节等价性}
-为了严格说明合并算法为什么正确，对任意需要物化的叶层虚拟地址 $a$，定义 $R_d(a)$ 为从第 $d$ 层（$d = 0$ 为叶层）开始查找所得到的字节值，$B_d$ 为第 $d$ 层的 \id{pages} 文件字节数组。设第 $d$ 层覆盖地址 $a$ 的条目为 $e_j$，则：
-\begin{equation}
-R_d(a)=\begin{cases}
- B_d[o_j(a)],& e_j\text{ 在本层实存（}\texttt{PE\_PRESENT}\text{）},\\
- R_{d+1}(a),& e_j\text{ 引用父层（}\texttt{PE\_PARENT}\text{）}.
-\end{cases}
-\end{equation}
-如果某一层找不到覆盖 $a$ 的条目，或者一直追到最老一层仍是父引用，则 $R_d(a)$ 无定义，算法直接报错退出。
+\subsection{逐字节等价性证明}
+为严谨表述离线合并的正确性，先明确算法接受的\textbf{良构输入前提（well-formedness preconditions）}：
+\begin{enumerate}
+\item 叶层 $d_0$ 沿 \id{parent} 形成的目录链 $d_0 \to d_1 \to \dots \to d_{L-1}$ 有限且无环；
+\item 链上参与合并的镜像均未启用压缩，既不含压缩元数据，也不含 \id{PE_PAYLOAD_ALIGNED} 标志或未物化的 \id{PE_LAZY}（即 \id{PE_LAZY} 置位但 \id{PE_PRESENT} 未置位）；
+\item 对 $d_0$ 中每个内存对象（进程按虚拟地址、共享内存按对象内偏移），各层 \id{pagemap} 内的区间均页对齐、互不重叠、长度为页大小 $P$ 的正整数倍，且每条本地 \id{PE_PRESENT} 条目在对应 \id{pages} 文件中均具备完整载荷字节；
+\item 叶层及其祖先中任意一条 \id{PE_PARENT} 区间所覆盖的每个页，在沿链向上追溯的过程中必然在某一层 $d_k$（$k < L$）命中 \id{PE_PRESENT} 实存条目。
+\end{enumerate}
 
-\textbf{命题 1（逐字节等价性）。} 在合法未压缩输入的前提下，合并输出中每个需物化的叶层地址 $a$ 所对应的字节均等于 $R_0(a)$，且输出索引不再包含任何 \id{PE_PARENT} 引用。
+定义 CRIU 恢复语义下的虚拟页读取函数 $R(d_k, a)$：对第 $k$ 层目录与有效虚拟页起始地址 $a$，若 $a$ 在 $d_k$ 中为 \id{PE_PRESENT}，则 $R(d_k, a)$ 返回 $d_k$ 的 \id{pages} 文件中对应偏移处的 $P$ 字节；若 $a$ 在 $d_k$ 中为 \id{PE_PARENT}，则递归返回 $R(d_{k+1}, a)$。
 
-\textbf{证明。} 对地址 $a$ 距离其首次实存层的层数 $k$ 做数学归纳：
+\begin{quote}
+\textbf{命题 1（离线合并的逐字节等价性）}\quad 在满足上述良构输入前提的增量链 $d_0 \to \dots \to d_{L-1}$ 上，记 \id{crit merge} 对 $d_0$ 生成的独立镜像目录为 $d^*$。则 $d^*$ 不含 \id{parent} 符号链接、其所有 \id{pagemap} 条目均不含 \id{PE_PARENT}，且对 $d_0$ 中每个内存对象的每个有效虚拟页地址 $a$，均有：
+\[
+R(d^*, a) = R(d_0, a).
+\]
+\end{quote}
+
+\noindent\textbf{证明}\quad 首先，构造阶段未复制 \id{parent} 符号链接，且输出至 $d^*$ 的所有条目均已清除 \id{PE_PARENT} 并置为 \id{PE_PRESENT}，故独立性成立。下证逐字节等价性：
+\begin{enumerate}
+\item \textbf{层内偏移正确性}：对任意层 $d_k$，算法先按磁盘原始顺序依式~\eqref{eq:file-offset}~为每个本地实存条目 $e$ 赋予偏移 $\operatorname{off}(e)$。由前提 2 与前提 3，只有 $\operatorname{in\_file}(e)$ 为真的条目在 \id{pages} 文件中连续占用 $e.\text{nr\_pages} \cdot P$ 字节且无对齐填充，故任意页 $a \in [e.\text{vaddr}, e.\text{end})$ 在 $d_k$ 的 \id{pages} 文件中的精确字节位置必为 $\operatorname{off}(e) + (a - e.\text{vaddr})$，且不因随后按 \id{vaddr} 排序建索引而改变。
+\item \textbf{归纳证明区间递归解析正确性}：由前提 1，目录链有限无环；对剩余链长 $L - k \ge 1$ 施归纳，证明任意合法查询区间 $[l, r)$ 经 $\operatorname{Resolve}(k, [l, r))$ 写出的第 $j$ 页（地址 $a = l + jP$）均等于 $R(d_k, a)$：
+  \begin{itemize}
+  \item \emph{归纳奠基（$L - k = 1$，即最旧祖先层 $k = L - 1$）}：由前提 4，最旧祖先层不存在待向上回溯的 \id{PE_PARENT} 页，查询区间 $[l, r)$ 内的每个游标 $c$ 必命中该层某条 \id{PE_PRESENT} 条目 $e$。由步骤 1，算法拷贝子区间 $[c, u)$（$u = \min(r, e.\text{end}) > c$）的连续字节，每页恰等于 $R(d_{L-1}, a)$；游标单调递增 $c \leftarrow u$，有限步内不重不漏覆盖 $[l, r)$。
+  \item \emph{归纳递推（$L - k > 1$）}：假设对第 $k + 1$ 层命题成立。在第 $k$ 层处理子区间 $[c, u)$ 时，若命中 \id{PE_PRESENT}，则直接由步骤 1 拷贝得到 $R(d_k, a)$；若命中 \id{PE_PARENT}，算法递归调用 $\operatorname{Resolve}(k+1, [c, u))$，由归纳假设其输出的每页字节恰等于 $R(d_{k+1}, a) = R(d_k, a)$。因 $u > c$ 且各层区间页对齐、互不重叠（前提 3），有限步内必精确覆盖 $[l, r)$。
+  \end{itemize}
+\item \textbf{输出偏移与合并保真性}：算法按叶层 $d_0$ 的所有有效区间顺序调用 $\operatorname{Resolve}(0, [e.\text{vaddr}, e.\text{end}))$，同步将结果页字节顺序追加至 $d^*$ 的 \id{pages} 文件，同时记录对应的 \id{PE_PRESENT} 条目。按四项条件合并相邻区间时，仅将两段在虚拟地址上紧邻且在输出 \id{pages} 文件中紧邻存储的 \id{PE_PRESENT} 区间拼合为一条更长区间，既不改变各页的虚拟地址归属，也不改变式~\eqref{eq:file-offset}~所给出的输出文件偏移。因此对任意有效页 $a$，均有 $R(d^*, a) = R(d_0, a)$。$\hfill\square$
+\end{enumerate}
+
+\subsection{时间与空间复杂度分析}
+设增量链长度为 $L$，全链所有 \id{pagemap} 条目总数为 $M$，单层最大条目数为 $m_{\max}$，叶层最终有效页总数为 $N_{\text{leaf}}$，单个页大小为 $P$，递归解析过程中执行的跨层区间查询总次数为 $Q$（由于叶层的每个有效页最多沿链向上查询 $L$ 层，故恒有上界 $Q \le L \cdot N_{\text{leaf}}$）。
 \begin{itemize}
-\item \textbf{基础步（$k=0$）}：地址 $a$ 在当前层就是本地实存，式~\eqref{eq:offset} 唯一确定了它在 $B_d$ 中的偏移，精确拷贝即得到 $B_d[o_j(a)] = R_d(a)$。
-\item \textbf{归纳步（$k+1$）}：当前层中覆盖 $a$ 的条目为父引用，算法把包含 $a$ 的子区间原样交给第 $d+1$ 层解析；此时距离首次实存层变为 $k$，由归纳假设，递归调用返回正确字节 $R_{d+1}(a) = R_d(a)$。
+\item \textbf{时间复杂度}：为各层建立有序索引耗时 $O(M \log m_{\max})$；跨层二分定位与递归切分耗时 $O(Q \log m_{\max})$；流式读写输出页字节耗时 $O(N_{\text{leaf}} \cdot P)$。整体时间复杂度为
+\[
+O\!\left((M + Q)\log m_{\max} + N_{\text{leaf}} \cdot P\right).
+\]
+在真实内存镜像中，页字节拷贝项 $N_{\text{leaf}} \cdot P$ 占主导地位，且全部执行于原进程恢复运行后的离线阶段。
+\item \textbf{空间复杂度}：内存仅缓存各层索引表与单次流式拷贝缓冲区，占用 $O(M)$ 内存；磁盘峰值空间在暂存目录发布前为原有链路体积与输出独立镜像体积之和（即 $S_{\text{chain}} + S_{\text{merged}}$），发布并释放不再受保护的旧链后回落至目标保留集合体积。
 \end{itemize}
-再看区间划分：在每一层的循环中，\id{stop = min(hi, end)} 且条目满足 $l_j \le \texttt{addr} < r_j$，因此每轮迭代后新起点 \id{addr} 严格递增，算法必然在有限步内终止，且所有处理过的子区间首尾相接、既无重叠也无遗漏。输出端严格按叶层顺序写入这些字节，并把所有已物化条目标为 \id{PE_PRESENT}、清除 \id{PE_PARENT}。最后的相邻区间合并只调整同属性条目的边界，不改动已经写入 \id{pages} 文件的字节顺序。证毕。
-
-\subsection{时间与空间复杂度上界}
-设某一个 \id{pagemap} 沿父链共涉及 $D$ 层，第 $d$ 层有 $n_d$ 条索引记录，总记录数 $N = \sum_d n_d$，单层最大记录数为 $n_{\max}$；用 $Q$ 表示合并过程中（含递归）执行二分定位的总次数，$B$ 表示最终物化写入的总字节数。在按字节计费的读写模型下，合并耗时上界为：
-\begin{equation}
-O\left(\sum_d n_d\log(1+n_d)+Q\log(1+n_{\max})+B\right).
-\end{equation}
-三项的物理含义非常清晰：第一项是对各层索引按虚拟地址排序的代价；第二项是 $Q$ 次二分查找的代价；第三项是顺序搬运 $B$ 字节页数据的磁盘 I/O 代价。如果请求共覆盖 $P$ 个基页且区间均按页对齐，每个基页在每一层至多被查询一次，因此 $Q \le D P$。
-
-在空间开销上，内存里只需常驻各层的索引数组、深度至多为 $D$ 的递归栈以及一块固定大小的读写缓冲区，\textbf{不需要把几十上百兆的 \id{pages} 文件整体读进内存}。但磁盘空间需要特别留意：在最终原子改名发布之前，输入链目录和临时输出目录必须同时存在于磁盘上，因此规划磁盘配额时，不能只按合并后的单个目录大小来估算峰值占用。
 
 \section{本章小结}
-本章通过 \id{crit merge} 解决了“单个选中检查点如何脱离祖先目录”的问题，并用命题 1 保证了逐字节等价。但回到第~\ref{ch:intro}~章提出的矛盾：把第 4 轮合并成独立目录，只解除了第 4 轮对历史的依赖，并没有改写第 3 轮对第 2 轮、第 1 轮的引用。如果用户要求同时保留第 3 轮和第 4 轮，什么时候才能真正删掉旧目录？下一章在周期检查点管理程序 \id{ckptd} 中给出严格解答。
+本章通过最小四页实例与三层四页模型揭示了 CRIU 增量镜像中“虚拟页号不等于文件偏移”和“跨层区间分裂”两个核心难点，设计并实现了以叶层索引为权威、先算偏移后排序、按地址区间递归物化并满足四项条件合并相邻区间的离线合并算法 \id{crit merge}。命题 1 在明确的良构输入前提下证明了输出镜像与原增量链的逐字节等价性。下一章将把单点独立性放入多轮周期检查点的长期运行场景，解决多恢复点共存时的安全回收与生命周期管理问题。

@@ -2,13 +2,13 @@
 %->> 项目自定义排版
 %->  页面尺寸、章标题格式、图/表/公式标题样式、页眉页脚、参考文献与
 %->  超链接均已由 Style/ucasthesis.cls 与 Style/artratex.sty 提供，
-%->  本文件只补充本项目所需的宏与少量版式参数。
+%->  本文件补充本项目所需的宏、版式参数与封面样式。
 %---------------------------------------------------------------------------%
 \usepackage{tcolorbox}
 \usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds}
 \usepackage{needspace}
 %-\
-%-> 图表与公式按章编号，与模板 Mainmatter 的约定一致
+%-> 图表与公式按章编号，与模板 Mainmatter 约定一致
 %-\
 \renewcommand{\thefigure}{\thechapter-\arabic{figure}}
 \renewcommand{\thetable}{\thechapter-\arabic{table}}
@@ -22,9 +22,9 @@
 \setlength{\floatsep}{9pt plus 2pt minus 2pt}
 \setlength{\intextsep}{9pt plus 2pt minus 2pt}
 %-\
-%-> 表格列型
+%-> 表格列型（避免与 artratex 已有列型冲突）
 %-\
-\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
 \newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
 \renewcommand{\arraystretch}{1.22}
 \setlength{\tabcolsep}{5pt}
@@ -40,10 +40,13 @@
 \definecolor{softblue}{HTML}{EDF3F8}
 \definecolor{softgreen}{HTML}{EDF5EE}
 \definecolor{softamber}{HTML}{FBF3E4}
+\definecolor{softred}{HTML}{FCEEEE}
 %-\
-%-> 行内标记：\code 暖米底（标识符/函数名）、\asm 冷蓝底（汇编片段）、
-%->          \codeplain 无底色（长片段，可断行）
+%-> 行内标记：\id 等宽代码标识符（用于命令、选项、文件名、常量、系统调用）
+%->          \code 暖米底强调标识符、\asm 冷蓝底汇编片段
 %-\
+\DeclareRobustCommand{\id}[1]{{\small\ttfamily\detokenize{#1}}}
+\AtBeginDocument{\pdfstringdefDisableCommands{\def\id#1{#1}}}
 \newcommand{\code}[1]{\tcbox[on line,colback=codebg,colframe=codebg,boxrule=0pt,
   arc=1.2pt,boxsep=1pt,left=1.5pt,right=1.5pt,top=0.5pt,bottom=0.5pt,
   fontupper=\ttfamily\small\color{codefg}]{\detokenize{#1}}}
@@ -52,11 +55,8 @@
   fontupper=\ttfamily\small\color{asmfg}]{#1}}
 \newcommand{\codeplain}[1]{\texttt{\detokenize{#1}}}
 %-\
-%-> 代码块：中文标签、细小字号、语法高亮
+%-> 代码块：中文标签、等宽字体改回 DejaVu Sans Mono（含箭头字形）
 %-\
-%  artratex 在检测到 XITS 时把等宽族也指向 XITS，而 XITS 缺 U+2192/U+2191
-%  等符号字形，代码块里的箭头会报 Missing character。这里把等宽族改回
-%  DejaVu Sans Mono（含箭头字形），中文由 CJKmonofont 兜底。
 \setmonofont{DejaVu Sans Mono}[Scale=0.82]
 \renewcommand{\lstlistingname}{代码块}
 \lstset{%
@@ -69,20 +69,26 @@
   keywordstyle=\color{blue!60!black}\bfseries,
   commentstyle=\color{muted}\itshape,
   stringstyle=\color{red!55!black},
-  morekeywords={uint64_t,true,false}}
+  morekeywords={uint64_t,size_t,pid_t,true,false}}
 \lstdefinestyle{pseudopy}{language={[3]Python},morekeywords=[2]{None,True,False}}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
-\newcommand{\id}[1]{{\small\ttfamily\detokenize{#1}}}
+%-\
+%-> 封面：含校徽、报告类型、论文中英文题目、作者与课程信息
+%-\
 \newcommand{\makecoverpage}{
 \thispagestyle{empty}\begin{center}
-\vspace*{12mm}\includegraphics[scale=.095]{ucas_logo}\par\vspace{24mm}
-{\zihao{1}\heiti 课程实验报告\par}
+\vspace*{10mm}\includegraphics[scale=.095]{ucas_logo}\par\vspace{16mm}
+{\zihao{2}\heiti 课程实验报告\par}\vspace{14mm}
+{\zihao{-2}\heiti 基于 CRIU 的增量检查点合并与进程状态恢复\par}\vspace{4mm}
+{\zihao{4}\color{muted} Offline Consolidation and Process State Restoration of CRIU Incremental Checkpoints\par}
 \vfill\renewcommand{\arraystretch}{1.55}\zihao{4}
-\begin{tabular}{lc}作者姓名 & \underline{\makebox[68mm]{王靳, 郭陈谆, 李卓航}}\\
-课\qquad 程&\underline{\makebox[68mm]{高级操作系统教程}}\end{tabular}
+\begin{tabular}{lc}
+作者姓名 & \underline{\makebox[72mm]{王靳，郭陈谆，李卓航}}\\
+课\qquad 程 & \underline{\makebox[72mm]{高级操作系统教程}}
+\end{tabular}
 \vfill 2026 年 12 月\par\vspace{8mm}\end{center}\clearpage}
 \AtEndPreamble{\usepackage{xurl}}
-\setcounter{tocdepth}{1}
+\setcounter{tocdepth}{2}
 \renewcommand{\cleardoublepage}[1][plain]{\clearpage}
 \raggedbottom

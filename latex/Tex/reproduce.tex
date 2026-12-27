@@ -1,526 +1,266 @@
-\chapter{核心实现代码}\label{app:code}
-本附录收录本文自行实现的核心模块源码，供读者对照正文算法与实验设计逐行核查；完整工程归档于公开实验仓库\cite{src,lab}。
+\chapter{补充机制、核心算法与实验记录}\label{app:code}
+本附录为正文提供完全自包含的补充材料，不依赖外部工程目录结构。内容涵盖：CRIU 底层补充机制、\id{crit merge} 与 \id{ckptd} 的自包含算法描述、自校验负载 \id{mpc} 核心逻辑、256 组穷举与 8 项边界回归协议，以及 openEuler RPM 分包交付说明。
 
-\section{离线镜像合并实现（CRIT merge）}\label{app:crit-merge}
-以下代码实现了第~\ref{ch:merge}~章所述的跨层索引解析、按原始文件顺序计算偏移、递归复制父层实存页、相邻同属性区间合并以及临时目录原子发布逻辑。
+\section{CRIU 采集与恢复补充机制}\label{app:criu-supp}
+\subsection{Compel bootstrap 远程系统调用微流程}
+正文第~\ref{ch:criu}~章介绍了 dumper 通过 Compel 向已暂停的 dumpee 注入 parasite 并建立 Unix domain socket 通道的主线。在 x86-64 上，bootstrap 阶段单次远程系统调用的底层步骤如下：
+\begin{enumerate}
+\item \textbf{保存现场}：调用 \id{PTRACE_GETREGS} 备份 dumpee 原寄存器组，并用 \id{PTRACE_PEEKDATA} 保存当前指令指针 \id{RIP} 处的一小段原始机器码；
+\item \textbf{改写指令与参数}：将 \id{RIP} 处临时写入 \id{syscall}（\id{0x0f 0x05}）紧接软件断点 \id{int3}（\id{0xcc}），再通过 \id{PTRACE_SETREGS} 把系统调用号与参数填入约定寄存器；
+\item \textbf{单次执行并截停}：调用 \id{PTRACE_CONT} 放行目标线程，内核在目标进程上下文中执行完该系统调用后立即撞上 \id{int3} 触发 \id{SIGTRAP} 暂停，控制权自动交回 dumper，dumper 读取返回值寄存器（\id{RAX}）；
+\item \textbf{反序治愈（cure）}：完成 parasite 守护循环采集后，按注入的逆序解除临时代码页与参数页映射，写回备份的原始指令与寄存器组，确保 \id{-R} 放行后原进程地址空间不残留任何额外 VMA。
+\end{enumerate}
 
-\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={CRIT 离线合并核心实现（\id{_PagemapLevel}、\id{_copy_resolved} 与 \id{merge_cmd}）},label={lst:app-merge}]
-class _PagemapLevel:
-    def __init__(self, directory, pagemap_name):
-        with open(os.path.join(directory, pagemap_name), 'rb') as image:
-            pagemap = pycriu.images.load(image)
-        if not pagemap['entries']:
-            raise CritTransformError("%s/%s has no pagemap head" %
-                                     (directory, pagemap_name))
-        self.magic = pagemap['magic']
-        self.head = pagemap['entries'][0]
-        self.entries = pagemap['entries'][1:]
-        self.pages_name = 'pages-%d.img' % self.head['pages_id']
-        self.pages_path = os.path.join(directory, self.pages_name)
-        self.spans = sorted(self._spans(pagemap_name))
-        self.starts = [span[0] for span in self.spans]
+\subsection{恢复阶段表与交互终端 \id{--shell-job} 边界}
+表~\ref{tab:app-stages}~总结了 CRIU 多进程恢复过程中依赖 \id{futex} 屏障同步的核心阶段，以及各阶段需要防止的竞态条件。
 
-    def _spans(self, pagemap_name):
-        offset = 0
-        for index, entry in enumerate(self.entries, 1):
-            flags = _pagemap_flags(entry)
-            if _has_compression_metadata(entry) or flags & PE_PAYLOAD_ALIGNED:
-                _entry_error(pagemap_name, index,
-                             "compressed payloads cannot be merged")
-            if flags & PE_LAZY and not flags & PE_PRESENT:
-                _entry_error(pagemap_name, index,
-                             "lazy pages are not stored in the images")
-            start = entry['vaddr']
-            end = start + _get_nr_pages(entry) * PAGE_SIZE
-            yield start, end, flags, offset
-            if flags & PE_PRESENT:
-                offset += end - start
+\begin{table}[htbp]
+\centering
+\caption{CRIU 多进程恢复的核心同步阶段与并发隔离目标}\label{tab:app-stages}
+\small
+\begin{tabularx}{\textwidth}{P{4.6cm}L}
+\toprule
+恢复阶段名称 & 阶段职责与屏障防止的竞态条件\\
+\midrule
+\id{CR_STATE_ROOT_TASK} & coordinator 派生进程树根任务，完成基础共享状态与命名空间准备\\
+\id{CR_STATE_FORKING} & 各父进程按拓扑顺序派生全部子进程并申请目标 PID；根任务待计数降至 1 后推进至下一阶段\\
+\id{CR_STATE_PRE_RESTORER} & 各进程重建文件描述符、管道、共享内存等内核对象并准备凭证，确保对象配对在切换内存映射前完成\\
+\id{CR_STATE_RESTORE} & 各进程在空闲虚拟地址注入并跳入 restorer 代码段，解除恢复期映射并按 \id{pagemap}/\id{pages} 装回原地址空间\\
+\id{CR_STATE_RESTORE_SIGCHLD} & 在 restorer 内部恢复信号掩码与 \id{SIGCHLD} 语义，避免提前触发父进程信号处理\\
+\id{CR_STATE_RESTORE_CREDS} & 在 restorer 内部降权恢复目标 \id{uid}/\id{gid} 与能力集（capabilities）\\
+\id{CR_STATE_COMPLETE} & restorer 完成全部同步收尾后标记恢复完成，各进程由用户态调用 \id{rt_sigreturn} 恢复寄存器并续跑\\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-    def locate(self, address):
-        index = bisect.bisect_right(self.starts, address) - 1
-        if index < 0 or address >= self.spans[index][1]:
-            raise CritTransformError("%s has no pagemap entry for 0x%x" %
-                                     (self.pages_path, address))
-        return self.spans[index]
+关于会话与终端边界：若目标进程未在启动时调用 \id{setsid()}，其会话（SID）和进程组（PGID）将继承自原交互式终端（例如原终端 SID 为 400）。在缺乏原终端的新环境中直接恢复会因会话领头进程不存在而失败；此时传入 \id{--shell-job} 可指示 CRIU 将恢复进程重新挂接到当前恢复命令所在的新会话（例如 SID 800）并接管控制终端，但这属于交互作业特例。对于周期检查点后台任务，采用 \id{setsid()} 使进程树自成独立会话更为稳妥。
 
+\section{增量镜像格式与 \id{crit merge} 核心算法}\label{app:merge-algo}
+表~\ref{tab:app-pm-fields}~列出了离线合并过程读取与重写的关键 \id{pagemap} 字段，代码块~\ref{lst:app-merge}~给出完全自包含的 \id{crit merge} 核心算法伪代码。
 
-def _copy_resolved(levels, sources, depth, address, end, output):
-    level = levels[depth]
-    while address < end:
-        start, stop, flags, offset = level.locate(address)
-        chunk_end = min(stop, end)
+\begin{table}[htbp]
+\centering
+\caption{CRIU \id{pagemap} 文件中的关键条目字段与离线合并处理规则}\label{tab:app-pm-fields}
+\small
+\begin{tabularx}{\textwidth}{P{2.8cm}P{3.0cm}L}
+\toprule
+字段名 & 所属记录 & 离线合并处理规则\\
+\midrule
+\id{pages_id} & 头部记录（首条条目） & 标识关联的 \id{pages-<id>.img} 编号，输出目录统一规范写入\\
+\id{vaddr} & 区间条目 & 虚拟地址起始位置（页对齐），合并后用于二分定位与紧邻判断\\
+\id{nr_pages} & 区间条目 & 连续 4\,KiB 页数，按磁盘原顺序累加计算本地文件偏移\\
+\id{compat_nr_pages} & 区间条目（兼容字段） & 存在时随相邻区间合并同步累加，不得超过字段上限\\
+\id{flags} & 区间条目 & 清除 \id{PE_PARENT}（\id{0x1}），置位 \id{PE_PRESENT}（\id{0x4}），保留其余兼容页属性；拒绝压缩条目、\id{PE_PAYLOAD_ALIGNED} 及未伴随 \id{PE_PRESENT} 的 \id{PE_LAZY}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[style=pseudopy,caption={离线增量镜像合并（\id{crit merge}）自包含算法伪代码},label={lst:app-merge}]
+def build_level_index(dir_path, pagemap_name, page_size=4096):
+    header, raw_entries = read_pagemap(dir_path / pagemap_name)
+    pages_file = dir_path / f"pages-{header.pages_id}.img"
+    offset = 0
+    indexed = []
+    # 步骤 1：严格按磁盘原始顺序校验并计算本层实存条目的字节偏移
+    for e in raw_entries:
+        if has_compression_metadata(e) or (e.flags & PE_PAYLOAD_ALIGNED):
+            raise MergeError("compressed payloads cannot be merged")
+        if (e.flags & PE_LAZY) and not (e.flags & PE_PRESENT):
+            raise MergeError("unmaterialized lazy pages cannot be merged")
+        in_file = bool(e.flags & PE_PRESENT)
+        entry_off = offset if in_file else None
+        if in_file:
+            offset += e.nr_pages * page_size
+        indexed.append((e.vaddr, e.vaddr + e.nr_pages * page_size, e.flags, entry_off, e))
+    # 步骤 2：计算完偏移后再按 vaddr 升序排序，支持二分查找
+    indexed.sort(key=lambda item: item[0])
+    return LevelIndex(pages_file=pages_file, intervals=indexed)
+
+def resolve_range(levels, depth, l, r, out_pages_fp, page_size=4096):
+    if depth >= len(levels):
+        raise MergeError("broken parent chain: missing ancestor data")
+    cur = l
+    while cur < r:
+        interval = binary_search_covering(levels[depth].intervals, cur)
+        if interval is None:
+            raise MergeError(f"missing address {hex(cur)} at depth {depth}")
+        vstart, vend, flags, file_off, _ = interval
+        u = min(r, vend)
         if flags & PE_PRESENT:
-            sources[depth].seek(offset + address - start)
-            _copy_exact(sources[depth], output, chunk_end - address,
-                        level.pages_name)
-        elif flags & PE_PARENT and depth + 1 < len(levels):
-            _copy_resolved(levels, sources, depth + 1, address, chunk_end,
-                           output)
+            copy_bytes(levels[depth].pages_file, file_off + (cur - vstart), u - cur, out_pages_fp)
+        elif flags & PE_PARENT:
+            resolve_range(levels, depth + 1, cur, u, out_pages_fp, page_size)
         else:
-            raise CritTransformError("%s has no pages for 0x%x-0x%x" %
-                                     (level.pages_path, address, chunk_end))
-        address = chunk_end
+            raise MergeError(f"unsupported pagemap flags {hex(flags)}")
+        cur = u
 
-
-def _append_merged_entry(entries, entry):
-    prev = entries[-1]
-    flags = entry.get('flags', 0)
-    if flags & PE_PRESENT and prev.get('flags') == flags:
-        prev_pages = _get_nr_pages(prev)
-        nr_pages = prev_pages + _get_nr_pages(entry)
-        if (prev['vaddr'] + prev_pages * PAGE_SIZE == entry['vaddr'] and
-                nr_pages <= UINT32_MAX):
-            prev['nr_pages'] = prev['compat_nr_pages'] = nr_pages
-            return
-    entries.append(entry)
-
-
-def _merge_pagemap(chain, pagemap_name, output_dir):
-    levels = []
-    for directory in chain:
-        if not os.path.isfile(os.path.join(directory, pagemap_name)):
-            break
-        levels.append(_PagemapLevel(directory, pagemap_name))
-    leaf = levels[0]
-    merged_entries = [dict(leaf.head)]
-
-    with ExitStack() as stack:
-        sources = [stack.enter_context(open(level.pages_path, 'rb'))
-                   for level in levels]
-        output = stack.enter_context(
-            open(os.path.join(output_dir, leaf.pages_name), 'wb'))
-        for entry in leaf.entries:
-            flags = _pagemap_flags(entry)
-            merged = dict(entry)
-            if flags & (PE_PRESENT | PE_PARENT):
-                merged.pop('in_parent', None)
-                merged['flags'] = (flags & ~PE_PARENT) | PE_PRESENT
-                start = entry['vaddr']
-                end = start + _get_nr_pages(entry) * PAGE_SIZE
-                _copy_resolved(levels, sources, 0, start, end, output)
-            _append_merged_entry(merged_entries, merged)
-        output.flush()
-        os.fsync(output.fileno())
-
-    with open(os.path.join(output_dir, pagemap_name), 'wb') as image:
-        pycriu.images.dump({'magic': leaf.magic, 'entries': merged_entries},
-                           image)
-
-
-def merge_cmd(opts):
-    output = os.path.abspath(opts['out'])
-    if os.path.lexists(output):
-        print("Error: %s already exists" % output, file=sys.stderr)
-        return 1
-
-    staging = None
+def crit_merge(leaf_dir, out_dir):
+    if exists(out_dir):
+        raise MergeError("output directory already exists")
+    chain = walk_parent_chain_acyclic(leaf_dir)          # 检测循环与悬空父链
+    stage = make_temp_dir_beside(out_dir)                # 同文件系统暂存目录
     try:
-        staging = tempfile.mkdtemp(
-            prefix='.%s.crit-merge-' % os.path.basename(output),
-            dir=os.path.dirname(output))
-        chain = _snapshot_chain(opts['dir'])
-        for directory in chain:
-            if _inventory_compression_mode(_load_inventory(directory)[1]):
-                raise CritTransformError(
-                    "%s holds compressed pages; run 'crit decompress' "
-                    "on every directory of the chain first" % directory)
-        _copy_snapshot_files(chain[0], staging)
-        for name in sorted(os.listdir(chain[0])):
-            if _is_pagemap_image(name):
-                _merge_pagemap(chain, name, staging)
-        os.chmod(staging, stat.S_IMODE(os.stat(chain[0]).st_mode))
-        os.rename(staging, output)
-    except BaseException as exc:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
-        if not isinstance(exc, Exception):
-            raise
-        print("Error: failed to merge checkpoint: %s" % exc, file=sys.stderr)
-        return 1
-    return 0
+        copy_non_memory_images(leaf_dir, stage)          # 跳过 parent、pagemap-*、pages-*
+        for pm_name in list_pagemaps(leaf_dir):          # 含 pagemap-<pid> 与 pagemap-shmem-*
+            levels = [build_level_index(d, pm_name) for d in chain]
+            out_entries = []
+            with open_output_pages(stage, pm_name) as out_fp:
+                for e in read_pagemap_entries(leaf_dir / pm_name):
+                    resolve_range(levels, 0, e.vaddr, e.vaddr + e.nr_pages * 4096, out_fp)
+                    new_flags = (e.flags & ~PE_PARENT) | PE_PRESENT
+                    if can_coalesce(out_entries, e.vaddr, e.nr_pages, new_flags, max_pages=UINT32_MAX):
+                        out_entries[-1].nr_pages += e.nr_pages
+                        sync_compat_pages(out_entries[-1], e.nr_pages)
+                    else:
+                        out_entries.append(make_entry(e.vaddr, e.nr_pages, new_flags))
+            write_pagemap(stage / pm_name, out_entries)
+        os.rename(stage, out_dir)                        # 目录级原子发布
+    except Exception:
+        remove_tree_quietly(stage)
+        raise
 \end{lstlisting}
 
-\section{周期检查点管理与依赖闭包策略（ckptd）}\label{app:ckptd}
-以下代码对应第~\ref{ch:store}~章的策略计算（依赖闭包 $H$ 与回收集 $G$）、结构完整性校验、安全替换及周期调度循环。
+\section{周期检查点管理程序（\id{ckptd}）核心算法}\label{app:ckptd-algo}
+每个已提交检查点的元数据保存为结构化 JSON 记录，核心字段包括：\id{seq}（整数序号）、\id{created_at}（UTC 时间戳）、\id{pid}（源根进程号）、\id{kind}（\id{"snapshot"} 或 \id{"merged"}）、\id{parent}（父序号或 \id{null}）以及 \id{stats}（\id{pages_written}、\id{frozen_time}）。代码块~\ref{lst:app-ckptd}~给出了单轮周期调度、依赖闭包回收与按时间/序号选点的完整逻辑。
 
-\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={依赖闭包策略与恢复点选择（\id{RetentionPolicy} 与 \id{select_checkpoint}）},label={lst:app-policy}]
-@dataclass(frozen=True)
-class RetentionPolicy:
-    keep_last: int
-    max_chain_depth: int
+\begin{lstlisting}[style=pseudopy,caption={周期检查点调度、依赖闭包回收与选点恢复核心算法},label={lst:app-ckptd}]
+def compute_protected_closure(records, keep_last):
+    # records: {seq -> Record}, 满足 p(v) < v
+    ordered = sorted(records.keys())
+    protected = ordered[-keep_last:]
+    keep = set()
+    for seq in protected:
+        cur = seq
+        while cur is not None:
+            keep.add(cur)
+            cur = records[cur].parent
+    return keep
 
-    def __post_init__(self):
-        if self.keep_last < 1 or self.max_chain_depth < 1:
-            raise ValueError("keep_last and max_chain_depth must be at least 1")
+def checkpoint_round(store, criu, target_pid, keep_last, max_depth):
+    parent = store.latest_valid_seq()                    # 首次为空，其后为最新有效序号
+    # 1. 在暂存目录执行带 -R --track-mem 的增量（或全量）转储并提交元数据
+    ckpt = store.dump_and_commit(criu, target_pid, parent)
+    # 2. 若链深超过 max_depth，在进程已恢复运行的离线阶段触发 crit merge
+    if store.chain_depth(ckpt.seq) > max_depth:
+        ckpt = store.merge_and_replace(criu, ckpt.seq)
+    # 3. 依据命题 2 计算最小必须保留集合，按序号从新到旧删除差集
+    keep = compute_protected_closure(store.all_records(), keep_last)
+    doomed = sorted([s for s in store.all_records() if s not in keep], reverse=True)
+    for seq in doomed:
+        store.remove_checkpoint(seq)
+    return ckpt, doomed
 
-    def needs_merge(self, store, seq):
-        return len(store.chain(seq)) > self.max_chain_depth
-
-    def doomed(self, store):
-        checkpoints = store.checkpoints()
-        kept = set()
-        for checkpoint in checkpoints[-self.keep_last:]:
-            kept.update(store.chain(checkpoint.seq))
-        return sorted((c.seq for c in checkpoints if c.seq not in kept), reverse=True)
-
-
-def select_checkpoint(store, seq=None, before=None):
-    for checkpoint in reversed(store.checkpoints()):
-        if seq is not None and checkpoint.seq != seq:
-            continue
-        if before is not None and checkpoint.created > before:
-            continue
-        if store.is_restorable(checkpoint.seq):
-            return checkpoint
-    raise LookupError("no restorable checkpoint matches the request")
+def select_restorable(store, seq=None, before=None):
+    candidates = store.filter_candidates(seq=seq, before=before)
+    for cand in reversed(candidates):
+        if store.verify_chain_integrity(cand.seq):       # 核对目录、软链接与元数据一致性
+            return cand
+    raise RestoreError("no intact checkpoint matches selector")
 \end{lstlisting}
 
-\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={存储层链长追踪、结构校验与目录替换（\id{CheckpointStore} 核心方法）},label={lst:app-store}]
-class CheckpointStore:
-    def chain(self, seq):
-        seqs = []
-        current = seq
-        while current is not None:
-            if current in seqs:
-                raise ValueError(f"checkpoint chain loops at {current}")
-            seqs.append(current)
-            current = self.get(current).parent
-        return seqs
+\section{自校验多进程负载 \id{mpc} 核心逻辑}\label{app:mpc}
+代码块~\ref{lst:app-mpc}~给出了第~\ref{sec:mpc-design}~节所述 \id{mpc} 的核心 worker 循环与 supervisor 自检判定逻辑（省略命令行解析与错误退出样板代码，可独立阅读）。
 
-    def is_restorable(self, seq):
-        try:
-            seqs = self.chain(seq)
-        except (FileNotFoundError, ValueError):
-            return False
-        for child, parent in zip(seqs, seqs[1:]):
-            link = self.path(child) / "parent"
-            if not link.is_symlink() or link.resolve() != self.path(parent).resolve():
-                return False
-        return not os.path.lexists(self.path(seqs[-1]) / "parent")
-
-    def replace_with_merged(self, seq, merged_dir):
-        original = self.get(seq)
-        merged = Checkpoint(seq=seq, kind="merged", parent=None,
-                            created=original.created, pid=original.pid,
-                            stats=original.stats)
-        (merged_dir / METADATA_NAME).write_text(json.dumps(asdict(merged)))
-        retired = self.root / f".{seq:06d}.retired"
-        self.path(seq).rename(retired)
-        merged_dir.rename(self.path(seq))
-        shutil.rmtree(retired)
-        return merged
-
-    def remove(self, seq):
-        dependents = [c.seq for c in self.checkpoints() if c.parent == seq]
-        if dependents:
-            raise ValueError(f"checkpoint {seq} is the parent of {dependents}")
-        shutil.rmtree(self.path(seq))
-\end{lstlisting}
-
-\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={周期检查点调度主流程（\id{PeriodicCheckpointer}）},label={lst:app-daemon}]
-def compact(store, tool, seq):
-    merged_dir = store.root / f".{seq:06d}.merged"
-    tool.merge(store.path(seq), merged_dir)
-    return store.replace_with_merged(seq, merged_dir)
-
-class PeriodicCheckpointer:
-    def incremental_parent(self):
-        latest = self.store.latest()
-        if latest is None or latest.pid != self.pid:
-            return None
-        return latest
-
-    def dump_snapshot(self, parent):
-        seq = self.store.next_seq()
-        staging = self.store.staging(seq)
-        try:
-            self.tool.checkpoint("dump", self.pid, staging,
-                                 parent=self.store.path(parent.seq) if parent else None,
-                                 extra=("-R",))
-            stats = self.tool.dump_stats(staging)
-        except BaseException:
-            self.store.discard_staging(seq)
-            raise
-        checkpoint = Checkpoint(seq=seq, kind="snapshot",
-                                parent=parent.seq if parent else None,
-                                created=time.time(), pid=self.pid, stats=stats)
-        self.store.commit(checkpoint)
-        return checkpoint
-
-    def checkpoint_once(self):
-        checkpoint = self.dump_snapshot(self.incremental_parent())
-        if self.policy.needs_merge(self.store, checkpoint.seq):
-            checkpoint = compact(self.store, self.tool, checkpoint.seq)
-        doomed = self.policy.doomed(self.store)
-        for seq in doomed:
-            self.store.remove(seq)
-        self.replicate(checkpoint, doomed)
-        return checkpoint
-\end{lstlisting}
-
-\section{跨进程远程系统调用注入实现（mini\_compel）}\label{app:mini-compel}
-以下代码对应第~\ref{ch:criu}~章所述的极简 x86-64 注入引擎：通过 \id{ptrace} 在目标代码段临时放置 \id{syscall + int3} 桩指令、借助 \id{memfd_create} 建立跨进程共享内存、执行位置无关代码并无痕撤出。
-
-\begin{lstlisting}[language=C,basicstyle=\footnotesize\ttfamily,caption={远程系统调用桩与共享内存交换（\id{run_stub}、\id{mc_syscall} 与 \id{memfd_exchange}）},label={lst:app-compel}]
-static const uint8_t code_syscall[8] = {
-    0x0f, 0x05, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc
-};
-
-static long run_stub(struct mc_ctl *ctl, unsigned long stub_at, long nr,
-                     uint64_t a1, uint64_t a2, uint64_t a3,
-                     uint64_t a4, uint64_t a5, uint64_t a6)
-{
-    struct user_regs_struct regs = ctl->orig;
-    k_rtsigset_t block = ~0UL, origmask;
-    int status;
-
-    block &= ~(1UL << (SIGTRAP - 1));
-    if (ptrace(PTRACE_GETSIGMASK, ctl->pid, sizeof(origmask), &origmask) ||
-        ptrace(PTRACE_SETSIGMASK, ctl->pid, sizeof(block), &block))
-        return -1;
-
-    regs.rip = stub_at;
-    regs.rax = nr;
-    regs.orig_rax = -1;
-    regs.rdi = a1; regs.rsi = a2; regs.rdx = a3;
-    regs.r10 = a4; regs.r8  = a5; regs.r9  = a6;
-    if (ptrace(PTRACE_SETREGS, ctl->pid, 0, &regs) ||
-        ptrace(PTRACE_CONT, ctl->pid, 0, 0))
-        return -1;
-    if (waitpid(ctl->pid, &status, __WALL) != ctl->pid ||
-        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP)
-        return -1;
-    if (ptrace(PTRACE_GETREGS, ctl->pid, 0, &regs) ||
-        ptrace(PTRACE_SETSIGMASK, ctl->pid, sizeof(origmask), &origmask))
-        return -1;
-    return regs.rax;
-}
-
-long mc_syscall(struct mc_ctl *ctl, long nr, uint64_t a1, uint64_t a2,
-                uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
-{
-    long ret;
-    uint64_t saved, stub = 0;
-
-    errno = 0;
-    saved = ptrace(PTRACE_PEEKTEXT, ctl->pid, ctl->syscall_ip, 0);
-    if (errno)
-        return -1;
-    memcpy(&stub, code_syscall, sizeof(code_syscall));
-    if (ptrace(PTRACE_POKETEXT, ctl->pid, ctl->syscall_ip, stub))
-        return -1;
-    ret = run_stub(ctl, ctl->syscall_ip, nr, a1, a2, a3, a4, a5, a6);
-    ptrace(PTRACE_POKETEXT, ctl->pid, ctl->syscall_ip, saved);
-    return ret;
-}
-
-static int memfd_exchange(struct mc_ctl *ctl, size_t size)
-{
-    int fd, lfd;
-    unsigned long remote, scratch;
-    char procpath[64];
-    static const char name[16] = "mcparasite";
-
-    scratch = (ctl->orig.rsp - 0x200) & ~0xfULL;
-    if (ptrace(PTRACE_POKETEXT, ctl->pid, scratch, *(const uint64_t *)name) ||
-        ptrace(PTRACE_POKETEXT, ctl->pid, scratch + 8, *(const uint64_t *)(name + 8)))
-        return -1;
-
-    fd = mc_syscall(ctl, SYS_memfd_create, scratch, 0, 0, 0, 0, 0);
-    if (fd < 0)
-        return -1;
-    remote = mc_syscall(ctl, SYS_mmap, 0, size,
-                        PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
-    if ((long)remote < 0 && (long)remote > -4096) {
-        mc_syscall(ctl, SYS_close, fd, 0, 0, 0, 0, 0);
-        return -1;
-    }
-    ctl->target_base = remote;
-
-    snprintf(procpath, sizeof(procpath), "/proc/%d/fd/%d", ctl->pid, fd);
-    lfd = open(procpath, O_RDWR);
-    if (lfd < 0 || ftruncate(lfd, size) < 0) {
-        if (lfd >= 0) close(lfd);
-        mc_syscall(ctl, SYS_munmap, remote, size, 0, 0, 0, 0);
-        mc_syscall(ctl, SYS_close, fd, 0, 0, 0, 0, 0);
-        return -1;
-    }
-    ctl->local_base = (unsigned long)mmap(NULL, size,
-                                          PROT_READ | PROT_WRITE | PROT_EXEC,
-                                          MAP_SHARED, lfd, 0);
-    close(lfd);
-    mc_syscall(ctl, SYS_close, fd, 0, 0, 0, 0, 0);
-    ctl->map_len = size;
-    ctl->infected = true;
-    return ctl->local_base == (unsigned long)MAP_FAILED ? -1 : 0;
-}
-\end{lstlisting}
-
-\section{自校验多进程负载实现（mpc）}\label{app:mpc}
-以下代码对应第~\ref{ch:eval}~章的多进程自校验负载：工作进程周期性随机修改匿名内存页并同步维护期望数组，监督进程收到 \id{SIGUSR1} 后通过管道汇总校验结果与共享内存进度。
-
-\begin{lstlisting}[language=C,basicstyle=\footnotesize\ttfamily,caption={自校验多进程负载核心逻辑（\id{count_mismatched_pages}、\id{run_worker} 与 \id{shared_lag_is_consistent}）},label={lst:app-mpc}]
-static uint64_t count_mismatched_pages(const uint8_t *memory,
-                                       const uint64_t *expected, size_t pages)
-{
-    uint64_t mismatched = 0;
-
-    for (size_t page = 0; page < pages; page++)
-        if (*(const uint64_t *)(memory + page * PAGE_BYTES) != expected[page])
-            mismatched++;
-    return mismatched;
-}
-
-static void run_worker(int index, int command_fd, int report_fd)
-{
-    const struct workload_config *config = &supervisor.config;
-    uint8_t *memory = mmap(NULL, config->pages_per_worker * PAGE_BYTES,
-                           PROT_READ | PROT_WRITE,
+\begin{lstlisting}[language=C,caption={自校验多进程负载 \id{mpc} 的核心 worker 与 supervisor 判定逻辑},label={lst:app-mpc}]
+/* Worker：8 MiB 匿名私有 mmap 与 16 KiB 堆上 expected 分置不同 VMA */
+void run_worker(int idx, int cmd_fd, int rep_fd, size_t pages, unsigned u) {
+    uint8_t *memory = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    uint64_t *expected = calloc(config->pages_per_worker, sizeof(*expected));
-    uint64_t generation = 0;
-    unsigned seed = index + 1;
-
-    if (memory == MAP_FAILED || !expected ||
-        prctl(PR_SET_PDEATHSIG, SIGKILL) ||
-        fcntl(command_fd, F_SETFL, O_NONBLOCK))
-        _exit(2);
-
+    uint64_t *expected = calloc(pages, sizeof(uint64_t));
+    fcntl(cmd_fd, F_SETFL, O_NONBLOCK);      // 命令管非阻塞，避免停写脏页
+    uint64_t gen = 0;
+    unsigned seed = (unsigned)(idx + 1);
     for (;;) {
-        char command;
-        for (unsigned touch = 0; touch < config->touches_per_tick; touch++) {
-            size_t page = rand_r(&seed) % config->pages_per_worker;
-            generation++;
-            *(uint64_t *)(memory + page * PAGE_BYTES) = generation;
-            expected[page] = generation;
+        for (unsigned k = 0; k < u; k++) {   // 每轮有放回随机触碰 u 页
+            size_t p = rand_r(&seed) % pages;
+            gen++;
+            *(uint64_t *)(memory + p * 4096) = gen;
+            expected[p] = gen;
         }
-        supervisor.shared_generations[index] = generation;
-
-        if (read(command_fd, &command, 1) == 1) {
-            struct worker_report report = {
-                .generation = generation,
-                .mismatched_pages = count_mismatched_pages(
-                    memory, expected, config->pages_per_worker),
-            };
-            if (write(report_fd, &report, sizeof(report)) != (ssize_t)sizeof(report))
-                _exit(3);
-            if (command == 'q')
-                _exit(0);
+        shared_generations[idx] = gen;       // 无锁单写单读共享内存槽位
+        char cmd;
+        while (read(cmd_fd, &cmd, 1) == 1) {
+            if (cmd == 'v') {
+                uint64_t mis = 0;
+                for (size_t p = 0; p < pages; p++)
+                    if (*(uint64_t *)(memory + p * 4096) != expected[p]) mis++;
+                struct worker_report rep = { .generation = gen, .mismatched_pages = mis };
+                write_all(rep_fd, &rep, sizeof(rep));
+            }
         }
         nap_ms(10);
     }
 }
 
-static int shared_lag_is_consistent(uint64_t generation, uint64_t shared_before)
-{
-    uint64_t lag = generation - shared_before;
-    uint64_t step = supervisor.config.touches_per_tick;
-    return generation >= shared_before && lag <= 2 * step && lag % step == 0;
+/* Supervisor：收到 SIGUSR1 后校验每个 worker 的页一致与共享内存同步边界 */
+int verify_all_workers(int W, unsigned u) {
+    int pass = 1;
+    for (int i = 0; i < W; i++) {
+        uint64_t s = shared_generations[i];  // 先读共享内存样本 s
+        char cmd = 'v';
+        write_all(links[i].cmd_fd, &cmd, 1);
+        struct worker_report rep;
+        read_all(links[i].rep_fd, &rep, sizeof(rep));  // 阻塞等待报告
+        uint64_t g = rep.generation;
+        int lag_ok = (g >= s) && ((g - s) <= 2ULL * u) && (((g - s) % u) == 0);
+        if (rep.mismatched_pages != 0 || !lag_ok) pass = 0;
+    }
+    return pass;
 }
 \end{lstlisting}
 
-\section{三层四页穷举对照脚本}\label{app:exhaust}
-以下代码实现了第~\ref{ch:eval}~章中全部 256 种三层四页增量组合的构造与逐字节参考校验。
+\section{穷举字节对照与八项边界回归协议}\label{app:exhaust-proto}
+\subsection{三层四页 256 组穷举协议}
+固定基本页大小 $P = 4096\text{\,B}$、基址 \id{BASE} 与 4 个连续虚拟页（索引 $i \in \{0, 1, 2, 3\}$）。定义确定性页内容生成函数 $\text{page}(k)$ 为单字节值 $k$ 重复 $4096$ 次。对任意一对 4 位掩码 $(a, b) \in \{0, \dots, 15\}^2$：
+\begin{enumerate}
+\item 构造 3 层目录 $d \in \{0, 1, 2\}$，对应掩码列表 $[15, a, b]$（根层全为本地页）；
+\item 在第 $d$ 层，若掩码第 $i$ 位为 1，标记该页为 \id{PE_PRESENT}，生成字节页 $\text{page}(1 + 4d + i)$ 追加至本层 \id{pages} 文件并更新独立参考数组 $\text{state}[i]$；否则标记为 \id{PE_PARENT}；同层相邻同标志页合并为单条 \id{pagemap} 区间；除根层外建立指向前一层目录的 \id{parent} 软链接；
+\item 对叶层（$d = 2$）执行 \id{crit merge}，断言退出码为 0、输出页文件字节与 $\text{state}[0]\|\text{state}[1]\|\text{state}[2]\|\text{state}[3]$ 逐字节相同、输出 \id{pagemap} 坍缩为单条 4 页 \id{PE_PRESENT} 区间，且输出目录不含 \id{parent} 符号链接。
+\end{enumerate}
 
-\begin{lstlisting}[style=pseudopy,basicstyle=\footnotesize\ttfamily,caption={三层四页 256 组穷举字节对照脚本},label={lst:app-exhaust}]
-import itertools, os, sys, tempfile
-from pathlib import Path
+\subsection{八项边界与负例回归矩阵}
+表~\ref{tab:app-regressions}~汇总了八项专项回归测试的输入构造与验证目标。
 
-source = Path(sys.argv[1]).resolve()
-sys.path[:0] = [str(source / x) for x in ['lib', 'crit', 'test/others/crit']]
-import crit_merge_tests as c
+\begin{table}[htbp]
+\centering
+\caption{\id{crit merge} 八项边界与负例回归测试矩阵}\label{tab:app-regressions}
+\small
+\begin{tabularx}{\textwidth}{P{2.8cm}P{4.4cm}L}
+\toprule
+回归用例 & 输入构造 & 期望行为与断言\\
+\midrule
+父页内联 & 叶层同时包含本地页与单层父引用 & 正确物化父页并生成独立目录\\
+属性与连续性合并约束 & 相邻区间存在不同页标志或虚拟地址间隔 & 仅合并同时满足四条件的区间，不同属性或非连续区间保持分离\\
+兼容页数上限 & 合并后累计页数触及兼容字段上限 & 正确拆分或保持字段合法，不发生整数溢出\\
+多层递归回溯 & 三层及以上深链，且叶层单条父区间在父层被分裂 & 跨层递归拆段并精确拷贝各层实存字节\\
+循环父链检测 & 目录 \id{parent} 软链接构成环路 & 立即返回非零错误，不产生无限递归\\
+父层缺段检测 & 叶层请求的虚拟页在整条祖先链中缺失 & 返回非零错误，且目标路径与暂存目录均不残留\\
+压缩链拒绝 & 输入镜像包含当前离线合并未支持的压缩页格式 & 显式报错退出，拒绝产出损坏输出\\
+输出目录已存在保护 & 指定已存在的输出目录路径 & 拒绝覆盖并保护原有目录内容\\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-count = 0
-for a, b in itertools.product(range(16), repeat=2):
-    with tempfile.TemporaryDirectory() as tmp:
-        state = [None] * 4
-        parent = None
-        for d, mask in enumerate([15, a, b]):
-            payload = b''
-            entries = []
-            for i in range(4):
-                local = mask & (1 << i)
-                flag = c.PE_PRESENT if local else c.PE_PARENT
-                if local:
-                    state[i] = c.page(1 + 4 * d + i)
-                    payload += state[i]
-                if entries and entries[-1]['flags'] == flag:
-                    entries[-1]['nr_pages'] += 1
-                    entries[-1]['compat_nr_pages'] += 1
-                else:
-                    entries.append(c.entry(i, 1, flag))
-            path = Path(tmp) / str(d)
-            c.snapshot(path, entries, payload, parent)
-            parent = path
-        out = Path(tmp) / 'out'
-        status, err = c.merge(str(parent), str(out))
-        assert status == 0, err
-        e, data = c.merged_images(out)
-        assert data == b''.join(state)
-        assert (len(e) == 1 and e[0]['vaddr'] == c.BASE and
-                e[0]['nr_pages'] == 4 and e[0]['flags'] == 4)
-        assert not os.path.lexists(out / 'parent')
-        count += 1
-print(count, 'chains;', count * 4, 'pages;', count * 4 * c.PAGE_SIZE, 'bytes verified')
-\end{lstlisting}
+\section{openEuler RPM 自动化打包与工程交付说明}\label{app:rpm}
+为便于在 openEuler 24.03 LTS SP2 发行版环境中分发实验产物，项目基于容器化构建流程（在非特权用户下执行 \id{rpmbuild}）实现了带 \id{crit merge} 的 CRIU 与周期管理程序 \id{ckptd} 的自动化 RPM 打包。表~\ref{tab:app-rpm}~列出了构建产出的软件包划分与关键依赖约束。
 
-\section{openEuler RPM 自动化构建工作流}\label{app:rpm}
-以下工作流配置实现了第~\ref{ch:store}~章所述的 GitHub Actions 自动化打包流程：在 openEuler 24.03 LTS SP2 容器中同步版本、创建非特权构建用户、依次构建 CRIU 与 \id{ckptd} 的 RPM/SRPM，并按触发方式发布至 GitHub Release 或工作流产物。
+\begin{table}[htbp]
+\centering
+\caption{openEuler 24.03 LTS SP2 下的 RPM 分包结构与交付边界}\label{tab:app-rpm}
+\small
+\begin{tabularx}{\textwidth}{P{3.6cm}P{1.7cm}L}
+\toprule
+软件包名 & 架构 & 交付内容与依赖约束\\
+\midrule
+\id{criu} & \id{x86_64} & 主可执行程序 \id{criu} 与运行时库（虚拟提供 \id{criu-libs} 与 \id{crtools}）\\
+\id{criu-devel} & \id{x86_64} & C 开发头文件与链接接口\\
+\id{python3-criu} & \id{x86_64} & CRIU Python 镜像解析绑定（供 \id{crit} 调用）\\
+\id{crit} & \id{x86_64} & 包含本文实现的 \id{crit merge} 子命令；锁定同版本 \id{python3-criu}\\
+\id{criu-ns} & \id{x86_64} & 命名空间封装辅助工具\\
+\id{criu-help} & \id{x86_64} & 手册页与文档文件\\
+\id{ckptd} & \id{noarch} & 周期检查点管理程序（纯 Python 实现，架构无关包），声明依赖 \id{criu} 与 \id{crit}\\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-\begin{lstlisting}[language={},basicstyle=\footnotesize\ttfamily,caption={面向 openEuler 的 GitHub Actions RPM 构建工作流},label={lst:app-rpm}]
-name: build-rpm
-on:
-  push:
-    tags: ['v*']
-  workflow_dispatch:
-
-jobs:
-  rpm:
-    runs-on: ubuntu-latest
-    container:
-      image: openeuler/openeuler:24.03-lts-sp2
-    steps:
-      - name: Install build dependencies
-        run: |
-          dnf install -y --nogpgcheck \
-            rpm-build rpmdevtools shadow-utils gcc make git tar \
-            protobuf-c-devel protobuf-devel protobuf-compiler \
-            libnl3-devel libnet-devel libcap-devel libcap-ng-devel \
-            libselinux-devel libbsd-devel libuuid-devel libaio-devel \
-            python3-devel python3-setuptools python3-pip python3-wheel \
-            python3-protobuf python3-PyYAML
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - name: Sync package version with tag
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          VER="${GITHUB_REF_NAME#v}"
-          sed -i "s/^Version:.*/Version:        ${VER}/" criu.spec
-          sed -i "s/^Version:.*/Version:        ${VER}/" ckptd.spec
-          sed -i "s/^version = \".*\"/version = \"${VER}\"/" pyproject.toml
-      - name: Create unprivileged builder user
-        run: |
-          useradd -m builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-      - name: Build criu & ckptd RPMs
-        run: |
-          su builder -c "bash build.sh criu"
-          su builder -c "bash build.sh ckptd"
-      - name: Attach RPMs to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            RPMS/**/*.rpm
-            SRPMS/**/*.rpm
-      - name: Upload RPMs as artifact (manual dispatch fallback)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: rpms
-          path: |
-            RPMS/**/*.rpm
-            SRPMS/**/*.rpm
-\end{lstlisting}
+\textbf{版本与路径交付边界（重要说明）}：发布标签构建会同步更新两份 RPM \id{spec} 文件（RPM 打包的构建规则与依赖描述文件）及 \id{ckptd} 的 Python 包版本，但该发行版本号与上游 CRIU 基准版本号（4.2.1）属于不同版本序列；此外，当前 \id{ckptd} 的 \id{--criu-src} 参数（默认值 \id{/opt/criu}）要求提供源码构建式的目录布局，而非直接接收系统标准二进制路径（如 \id{/usr/sbin/criu}），因此安装 RPM 后尚不能脱离源码式工具目录直接运行 \id{ckptd}，后续需为 \id{ckptd} 增加系统路径发现模式以完成真正的“安装即用”交付。

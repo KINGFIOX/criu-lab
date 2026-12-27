@@ -1,7 +1,31 @@
-# CRIU lab report
+# CRIU Incremental Checkpoint Consolidation Report
 
-Run `make` in this directory to produce `build/Thesis.pdf` from `Thesis.tex`. All intermediate files go into `build/`. Run `make clean` to remove the generated files. The build uses XeLaTeX, BibTeX, the included UCAS template, Noto CJK and DejaVu Sans Mono. No experiment runtime is needed to compile the report.
+This directory is self-contained for building the PDF report and reproducing the paired THP statistics.
 
-Chapters are in `Tex/`. Run `python3 Data/summary.py` to reproduce the paired statistics from the included logs. The columns are pair, THP disable flag, anonymous huge pages (KiB), written pages, skipped pages, reuse (%), freeze (ms), chain, leaf and merged sizes (MiB), merge time (ms), and space reduction (%).
+## Build the PDF
 
-With the CRIU Python bindings built, run `/usr/bin/python3 Data/exhaust.py ../criu` for the bounded merge test. The Kata collection script requires the project test environment and writes logs beside itself. Copy `Data/` to a separate directory before collecting new samples to preserve the original measurements. Pass the absolute path to the repository as the argument to `collect.py`.
+Run `make` inside this directory to produce `build/Thesis.pdf` from `Thesis.tex`. All intermediate build artifacts are placed in `build/`. Run `make clean` to remove generated files.
+
+Requirements:
+- XeLaTeX and BibTeX (TeX Live with `pgfplots`, `tikz`, `tcolorbox`, `listings`, `booktabs`, `tabularx`)
+- Noto CJK fonts and DejaVu Sans Mono
+- No CRIU runtime or parent repository directory is required to compile the report.
+
+## Structure
+
+- `Thesis.tex`: main document entry point
+- `Tex/`: chapter sources (`abstract`, `intro`, `criu`, `merge`, `ckptd`, `evaluation`, `conclusion`, `reproduce`, `layout`)
+- `Biblio/ref.bib`: BibTeX bibliography
+- `Style/`: UCAS thesis class and styling macros
+- `Data/pair*-*.log`: 10 unmodified raw logs from the 5 paired THP experiments across 5 independent Kata guests
+- `Data/summary.py`: standard-library Python script that verifies all 10 logs and prints per-run values, group min/median/max, and paired differences
+
+## Reproduce Paired Statistics
+
+Run from this directory (requires Python 3, standard library only):
+
+```bash
+python3 Data/summary.py
+```
+
+The script checks that the 5 pairs come from 5 distinct guest `boot_id`s, that each run recorded 4 checkpoint rounds, and that post-merge restoration passed two consecutive self-checks with strictly increasing worker `generation` counters before printing summary statistics.
