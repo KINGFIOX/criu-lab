@@ -111,13 +111,15 @@
 .reveal pre table.hljs-ln tr {
 	transition: opacity 0.25s ease, background-color 0.25s ease;
 }
-
 .reveal pre table.hljs-ln td {
 	border: 0 !important;
 	padding: 1px 0 !important;
 	font-weight: 400 !important;
 	color: inherit !important;
-	background: transparent;
+	background: transparent !important;
+	white-space: pre !important;
+	word-break: normal !important;
+	overflow-wrap: normal !important;
 	line-height: inherit;
 	vertical-align: top;
 }
