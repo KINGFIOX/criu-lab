@@ -555,50 +555,39 @@ def __export_restore_task(args):
 				     第 3 列 · 核心工作一：crit merge 增量镜像离线合并（merge.tex + A.2）
 				     ================================================================ -->
 				<section>
-					<!-- 3.1 增量镜像物理结构与最小四页偏移表（主线必讲 · 0:45） -->
+					<!-- 3.1 为什么要合并增量检查点（主线必讲 · 0:45） -->
 					<section>
 						<div class="pad">
 							<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 离线镜像合并</div>
-							<h2 class="title">增量镜像怎么存？<code>pagemap</code> 是磁盘索引，<code>pages</code> 是紧凑字节流</h2>
+							<h2 class="title">想恢复到第 3 轮，为什么只拷走第 3 轮的目录还不够？</h2>
+							<div class="cols stretch g20">
+								<div class="card">
+									<h3>全量 dump</h3>
+									<p>把这次恢复所需的内存页都写进当前目录。即使没有以前的检查点，也能从这里恢复。</p>
+								</div>
+								<div class="card acc">
+									<h3>增量 dump</h3>
+									<p>只写入相对上一轮有变化的页。没变的页只记一条引用，恢复时要去父目录找数据。</p>
+								</div>
+							</div>
+							<p style="margin:16px 0 6px"><b>假设有一页从第 1 轮开始就没变过。</b>恢复第 3 轮时，这页要去哪找？</p>
 							<div class="flow">
-								<div class="box"><b>采集后重置</b>清 <span class="m">soft-dirty</span> 跟踪</div>
-								<div class="arw">→</div>
-								<div class="box"><b>应用继续跑</b>写页/新映射被标记</div>
-								<div class="arw">→</div>
-								<div class="box acc"><b>下一轮增量 dump</b>脏页落本地，未变写引用</div>
-								<div class="arw">→</div>
-								<div class="box hot"><b>离线 <code>crit merge</code></b>只读磁盘索引，不查运行页表</div>
+								<div class="box hot"><b>第 3 轮 · 增量</b>这一页引用第 2 轮</div>
+								<div class="arw txt">查父目录 →</div>
+								<div class="box"><b>第 2 轮 · 增量</b>这一页仍然是引用</div>
+								<div class="arw txt">继续查找 →</div>
+								<div class="box ok"><b>第 1 轮 · 全量</b>在这里读到页数据</div>
 							</div>
-							<div class="cols c4555 g20" style="margin-top: 4px">
-								<div class="card compact">
-									<h3><span class="tag">CRIT 磁盘双文件</span>类比“面向恢复的页表”</h3>
-									<ul class="xdense" style="margin-bottom:0">
-										<li>每个内存对象（进程或匿名 shmem）由磁盘索引 <span class="m">pagemap-*.img</span>（非 <span class="m">/proc</span>）与紧凑字节流 <span class="m">pages-&lt;id&gt;.img</span> 配对；<b>各层用各自头部 <span class="m">pages_id</span> 寻文件</b></li>
-										<li><b><span class="m">PE_PRESENT</span> (0x4)</b>：镜像存储标志，本层有实页</li>
-										<li><b><span class="m">PE_PARENT</span> (0x1)</b>：本层<b>占 0 字节</b>，去父目录找</li>
-									</ul>
-								</div>
-								<div>
-									<p class="small" style="margin-bottom:4px"><b>最小四页反直觉示例</b>（页大小 <i>P</i> = 4 KiB，基址 <span class="m">0x1000</span>）：</p>
-									<table class="compact">
-										<thead>
-											<tr><th>条目</th><th><span class="m">vaddr</span></th><th>页数</th><th>标志位</th><th>本层 <span class="m">pages</span> 偏移</th></tr>
-										</thead>
-										<tbody>
-											<tr><td><span class="m">e<sub>0</sub></span></td><td><span class="m">0x1000</span></td><td>2</td><td><span class="m">PE_PARENT</span></td><td><b>不占本层字节</b></td></tr>
-											<tr class="hi"><td><span class="m">e<sub>1</sub></span></td><td><span class="m">0x3000</span></td><td>1</td><td><span class="m">PE_PRESENT</span></td><td><b><span class="m">0x0000</span>（第 0 字节！）</b></td></tr>
-											<tr><td><span class="m">e<sub>2</sub></span></td><td><span class="m">0x4000</span></td><td>1</td><td><span class="m">PE_PARENT</span></td><td><b>不占本层字节</b></td></tr>
-										</tbody>
-									</table>
-									<p class="tiny" style="margin-top:4px">▲ <code>vaddr</code> 对进程为虚拟地址，对 shmem 为对象内偏移；虚拟页号不能直接乘 4096 当文件偏移。</p>
-								</div>
-							</div>
+							<p class="small">第 3 轮直接依赖第 2 轮，间接依赖第 1 轮。沿父链找全这些直接和间接依赖，就是求依赖关系的<b>传递闭包</b>。</p>
+							<div class="takeaway"><b>我们的做法</b>　用 <code>crit merge</code> 提前沿父链找齐第 3 轮引用的页，连同本轮已有的数据写入一个新目录。以后只拷走这个目录，就能恢复到第 3 轮。</div>
 						</div>
 						<aside class="notes">
 							<p><b>【主线必讲 · 约 45 秒 · 累计 2:25】</b></p>
-							<p>进入工作一：我在配套镜像工具 CRIT 中新增了 <b>crit merge</b>。采集时 Linux 靠 <code>soft-dirty</code> 帮 CRIU 挑出写过或新映射的页；落盘后合并只读静态文件，不再查运行页表。</p>
-							<p>每个内存对象由磁盘索引 <code>pagemap</code>（可类比面向恢复的页表，每层靠各自 <code>pages_id</code> 绑定数据文件）和紧凑字节流 <code>pages</code> 配对。注意 <code>PE_PRESENT</code> 是镜像存储标志、占字节，而 <code>PE_PARENT</code> 在本层<b>占 0 字节</b>。所以右下表 <code>e₁</code> 虚址是 <code>0x3000</code>，却躺在文件<b>偏移 0</b>。</p>
+							<p>假如我要把第 3 轮的检查点拷到另一台机器，只拷这一个目录够吗？这取决于怎么保存内存页。全量 dump 把需要的页都存下来，增量 dump 只存变化的页，没变的就引用上一轮。</p>
+							<p>看这条链。有一页一直没变，第 3 轮指向第 2 轮，第 2 轮又指向第 1 轮。要恢复，就得把直接和间接依赖都找全，也就是求传递闭包。</p>
+							<p>所以我们在 CRIT 里加了 <code>crit merge</code>，提前把引用的页找回来，生成一个独立目录。下面用四页看它怎么找。</p>
 							<p><b>操作提示：</b>按 <b>↓</b> 进 3.2。</p>
+							<p><b>答疑备查（不计入口播）</b> 采集时 CRIU 借助 Linux 的 soft-dirty 跟踪写入和新映射。离线合并只读镜像文件。对进程或匿名共享内存，各层按 pagemap 头部的 pages_id 找到对应的 pages-&lt;id&gt;.img。进程按虚址查找，共享内存按对象内偏移查找。</p>
 						</aside>
 					</section>
 
@@ -618,7 +607,7 @@ def __export_restore_task(args):
 									<tr><td class="lbl"><b>合并第 3 层输出</b></td><td class="p-out">A</td><td class="p-out">E</td><td class="p-out">F</td><td class="p-out">D</td><td class="stream"><b>[A] [E] [F] [D]（1 条 4 页区间）</b></td></tr>
 								</tbody>
 							</table>
-							<p class="tiny" style="margin:2px 0 6px">图例：<span class="m">↑父</span> = <code>PE_PARENT</code>（本层无实页，占 0 B）；<span class="m">A–F</span> = <code>PE_PRESENT</code>（4096 B 实存页）。</p>
+							<p class="tiny" style="margin:2px 0 6px">索引 <code>pagemap</code> 记录每段页的来源。<b>↑父</b>（<code>PE_PARENT</code>）表示去父层找，在本层 <code>pages</code> 中占 0 B。<b>A–F</b>（<code>PE_PRESENT</code>）表示数据存在本层，每页 4 KiB。</p>
 							<div class="cols stretch g20">
 								<div class="card compact acc">
 									<h3><span class="tag">难点 1</span>虚拟页号 ≠ 文件偏移</h3>
@@ -632,7 +621,7 @@ def __export_restore_task(args):
 						</div>
 						<aside class="notes">
 							<p><b>【主线必讲 · 约 60 秒 · 累计 3:25】</b></p>
-							<p>用四个虚拟页把两个核心难点走一遍。表中 A–F 各代表 4 KiB 实存页，“↑父”表示 <code>PE_PARENT</code> 占 0 B。第 1 层存 A、B、C、D；第 2 层改了页 1 为 E；第 3 层改了页 2 为 F。</p>
+							<p>刚才一直没变的就是 A。每层用 <code>pagemap</code> 记录去哪找页，用 <code>pages</code> 存实际数据。字母代表本层实存的页，向上的箭头表示去父层找。第 1 层存 A、B、C、D；第 2 层改了页 1 为 E；第 3 层改了页 2 为 F。</p>
 							<p>合并第 3 层时：第一，F 虽在 <code>0x3000</code>，前两页皆为 <code>PE_PARENT</code>，所以 F 躺在文件偏移 0。第二，看前两页 <code>[0x1000, 0x3000)</code>，它们在第 3 层是一条连续 2 页的父引用；追到第 2 层时，<code>0x1000</code> 仍是 <code>PE_PARENT</code>（要继续追第 1 层拿 A），而 <code>0x2000</code> 在第 2 层直接拿到 E——一条连续请求被劈成两段不同来源！最后绿色行输出 <code>[A, E, F, D]</code> 并合并为 1 条 4 页区间。</p>
 							<p><b>操作提示：</b>直接按 <b>↓</b> 进入 3.3。</p>
 						</aside>
