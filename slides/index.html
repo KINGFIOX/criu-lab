@@ -747,42 +747,41 @@ def crit_merge(leaf_dir, out_dir):
 				     第 4 列 · 核心工作二：ckptd 周期检查点管理（ckptd.tex + A.3/A.6）
 				     ================================================================ -->
 				<section>
-					<!-- 4.1 从单点到多点：ckptd 架构与策略参数（主线必讲 · 0:45） -->
+					<!-- 4.1 ckptd 定时增量保存与按需合并（主线必讲 · 0:45） -->
 					<section>
 						<div class="pad">
 							<div class="kicker"><span class="idx">04</span>核心工作二 · ckptd 周期检查点管理</div>
-							<h2 class="title">单点独立还不够：<code>ckptd</code> 统一管选父、链长、回收与选点</h2>
-							<div class="flow">
-								<div class="box"><b>问题 1 · 选父基线</b>看最新点：同 PID 继承，否则全量</div>
-								<div class="arw">·</div>
-								<div class="box acc"><b>问题 2 · 安全回收</b>留最近 K 点，哪些目录能删？</div>
-								<div class="arw">·</div>
-								<div class="box hot"><b>问题 3 · 完好选点</b>最新/时间可回退，指定序号严报错</div>
-							</div>
-							<div class="cols stretch g20" style="margin-top: 6px">
+							<h2 class="title">如何让进程像游戏一样自动存档？</h2>
+							<p>手动存档要在 Shell 里执行 <code>criu dump</code>，读档用 <code>criu restore</code>。我们写了 <b>ckptd</b>，让它按设定的时间间隔自动保存进程状态。</p>
+							<div class="cols stretch g20">
 								<div class="card">
-									<h3><span class="tag">策略参数</span>两把标尺管住时间线</h3>
-									<ul>
-										<li><code>ckptd</code> 位于 CRIU 外层：六位序号目录（<span class="m">000001</span>…）+ JSON 元数据，底层采集与合并交由 CRIU 与 <code>crit merge</code></li>
-										<li><b>保留窗口 K（<span class="m">--keep-last</span>）</b>：需要保护的最近恢复点数</li>
-										<li><b>最大链长 D（<span class="m">--max-depth</span>）</b>：<b>含自身在内的目录个数</b>（独立目录深度为 1），超过 D 即触发离线合并</li>
-									</ul>
+									<h3>为什么用增量存档？</h3>
+									<p>每轮全量保存都会重复写入大量未变的内存页，既占磁盘，也可能延长进程暂停的时间。</p>
+									<p><b>首轮全量，后续增量。</b>只把变化的页写入新目录，未变的页沿用上一轮的数据。</p>
 								</div>
 								<div class="card acc">
-									<h3><span class="tag">双表示一致性</span>元数据 vs <code>parent</code> 软链接</h3>
-									<ul>
-										<li><code>ckptd</code> 靠元数据中的 <span class="m">parent</span> 序号算图；CRIU 恢复靠目录内真实 <span class="m">parent</span> 符号链接回溯页文件</li>
-										<li>选点恢复前逐级校验：整条父链齐全、无环可追到根、<b>每级软链接与元数据严格一致</b></li>
-										<li>默认最新与 <span class="m">--before</span> 遇残缺可前退至更早完好点；显式 <span class="m">--seq</span> 损坏则直接报错，绝不静默换版本</li>
-									</ul>
+									<h3>为什么还要合并？</h3>
+									<p>假设 A 从第 1 轮起就没变。恢复第 4 轮时，可能要沿着 <b>4 → 3 → 2 → 1</b> 才能找到 A。中间缺一层，恢复就可能失败。</p>
+									<p>所以我们设定最大链长 <b>D</b>，超过它就调用 <code>crit merge</code>。</p>
 								</div>
 							</div>
+							<div class="flow" style="margin-top:14px">
+								<div class="box"><b>第 3 轮</b>3 → 2 → 1，链长 3</div>
+								<div class="arw txt">定时保存 →</div>
+								<div class="box hot"><b>第 4 轮</b>4 → 3 → 2 → 1，超过 D = 3</div>
+								<div class="arw txt">离线合并 →</div>
+								<div class="box ok"><b>第 4 轮可独立恢复</b>链长回到 1</div>
+							</div>
+							<div class="takeaway">如果要保留最近 <b>K = 2</b> 个存档，也就是第 3、4 轮，<b>现在能删掉第 1、2 轮吗？</b></div>
 						</div>
 						<aside class="notes">
 							<p><b>【主线必讲 · 约 45 秒 · 累计 6:05】</b></p>
-							<p>长期运行系统还要回答三个管理问题，所以我设计了 CRIU 外层的 <b>ckptd</b>。</p>
-							<p>第一，选父基线：当前实验实现以源 PID 匹配作为选父条件，匹配最新点就做增量，否则重新全量；再用两个参数管住时间线——<b>K</b> 是保留的最近点数，<b>D</b> 是最大链长（按含自身目录个数算，独立目录深度为 1），超 D 触发离线合并。第二，多点怎么安全回收，下一页展开。第三，恢复前逐级校验元数据 <code>parent</code> 与磁盘软链接严格一致，指定 <code>--seq</code> 损坏直接报错。</p>
+							<p>之前我们在 Shell 里手动调用 CRIU 来存档和读档。我们想让进程像游戏一样自动存档，就写了 ckptd，定时调用 CRIU。</p>
+							<p>每次都全量保存，重复写入的页太多，既占空间，又可能让进程停得更久。所以第一次全量保存，之后做增量。</p>
+							<p>但看刚才的 A，假如它一直没变，恢复第 4 轮就得一路找到第 1 轮，中间断了就读不到。我们把最大链长 D 设为 3，第 4 轮一存完就离线合并，让它能独立恢复。</p>
+							<p>如果要留最近两个存档，第 1、2 轮现在能删吗？</p>
 							<p><b>操作提示：</b>按 <b>↓</b> 进入 4.2。</p>
+							<p><b>答疑备查（不计入口播）</b> 链长包含当前目录。实验实现用最新检查点的源 PID 匹配来选父，不匹配就重新全量保存。恢复前逐级核对 JSON 中的父序号和 parent 软链接，检查缺失和环。按最新或 --before 查询可回退到更早的完好点，显式指定 --seq 时遇到损坏直接报错。</p>
 						</aside>
 					</section>
 
