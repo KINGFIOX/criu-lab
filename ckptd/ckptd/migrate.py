@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 import time
@@ -85,19 +86,38 @@ def migrate_checkpoint_assisted(store, tool, remote, pid, remote_root):
     if latest is None or latest.pid != pid:
         raise LookupError(f"no checkpoint chain belongs to pid {pid}")
     start = time.monotonic()
-    for seq in reversed(store.chain(latest.seq)):
-        remote.push(store.path(seq), f"{remote_root}/{seq:06d}")
+    seq = store.next_seq()
+    destination = f"{remote_root}/{seq:06d}"
+    remote.run("test", "!", "-e", destination)
+    for ancestor in reversed(store.chain(latest.seq)):
+        remote.push(store.path(ancestor), f"{remote_root}/{ancestor:06d}")
+    # Reserve a hidden sibling before stopping the source. A failed transfer
+    # must not expose a checkpoint with metadata but incomplete image files.
+    remote_stage = f"{remote_root}/.{seq:06d}.partial"
+    remote.run("mkdir", "--", remote_stage)
     replicated = since(start)
     downtime_start = time.monotonic()
-    seq = store.next_seq()
     staging = store.staging(seq)
     tool.checkpoint("dump", pid, staging, parent=store.path(latest.seq))
-    remote.push(staging, f"{remote_root}/{seq:06d}")
-    new_pid = remote_restore(remote, tool, f"{remote_root}/{seq:06d}")
+    # The destination reuses this directory as a checkpoint store. Include the
+    # final record in the transfer, but publish locally only after restore.
+    created = time.time()
+    try:
+        stats = tool.dump_stats(staging)
+        if not isinstance(stats, dict):
+            raise ValueError("invalid dump stats")
+    except (OSError, subprocess.CalledProcessError, LookupError, TypeError, ValueError) as exc:
+        # The source has already stopped. Statistics are optional for restore.
+        logging.getLogger(__name__).warning("Missing final dump statistics: %s", exc)
+        stats = {}
+    final = Checkpoint(seq=seq, kind="final", parent=latest.seq, created=created, pid=pid, stats=stats)
+    store.write_metadata(final)
+    remote.push(staging, remote_stage)
+    remote.run("mv", "-T", "--", remote_stage, destination)
+    new_pid = remote_restore(remote, tool, destination)
     downtime = since(downtime_start)
     downtime_bytes = tree_bytes(staging)
-    store.commit(Checkpoint(seq=seq, kind="final", parent=latest.seq, created=time.time(),
-                            pid=pid, stats=tool.dump_stats(staging)))
+    store.publish(seq)
     return {"mode": "checkpoint", "replicate_s": replicated, "downtime_s": downtime,
             "downtime_bytes": downtime_bytes, "pid": new_pid}
 

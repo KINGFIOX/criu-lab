@@ -4,6 +4,7 @@ import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 METADATA_NAME = "ckptd.json"
 
@@ -12,7 +13,7 @@ METADATA_NAME = "ckptd.json"
 class Checkpoint:
     seq: int
     kind: str
-    parent: int | None
+    parent: Optional[int]
     created: float
     pid: int
     stats: dict = field(default_factory=dict)
@@ -96,10 +97,16 @@ class CheckpointStore:
         stems = (entry.name.lstrip(".").partition(".")[0] for entry in self.root.iterdir())
         return 1 + max((int(s) for s in stems if len(s) >= 6 and s.isdecimal()), default=0)
 
-    def commit(self, checkpoint):
+    def write_metadata(self, checkpoint):
         staging = self.staging(checkpoint.seq)
         (staging / METADATA_NAME).write_text(json.dumps(asdict(checkpoint)))
-        staging.rename(self.path(checkpoint.seq))
+
+    def publish(self, seq):
+        self.staging(seq).rename(self.path(seq))
+
+    def commit(self, checkpoint):
+        self.write_metadata(checkpoint)
+        self.publish(checkpoint.seq)
 
     def discard_staging(self, seq):
         shutil.rmtree(self.staging(seq), ignore_errors=True)

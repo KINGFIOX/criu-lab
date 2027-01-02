@@ -56,6 +56,23 @@ Use the PID printed by `restore` to request two fresh reports as described in th
 
 See [daemon.py](ckptd/daemon.py) for the snapshot loop, [policy.py](ckptd/policy.py) for retention, and [store.py](ckptd/store.py) for the on-disk layout.
 
+### Reusing a checkpoint migration destination
+
+Use a fresh, dedicated `--remote-root` for `migrate --mode checkpoint`. The
+command copies the ancestors and reserves a hidden staging directory before
+the final dump. It transfers the final `ckptd.json` with the images and
+renames the directory into place before remote restore. If the final dump
+statistics cannot be decoded, migration logs a warning and stores empty stats.
+
+An interrupted transfer can leave a hidden `.NNNNNN.partial` directory.
+If restore fails after the transfer, the completed destination copy remains
+available for inspection and retry. The source publishes its final record
+only after remote restore succeeds. Check both hosts before retrying.
+
+Older versions could omit the last `ckptd.json` at the destination. Preserve
+that directory and use a fresh store for new snapshots, or recover the
+matching metadata from the original source after verifying the images.
+
 ## Damaged checkpoint metadata
 
 If checkpoint 3 depends on 2 and `000002/ckptd.json` is missing or malformed,
