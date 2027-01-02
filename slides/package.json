@@ -1,0 +1,11 @@
+{
+  "name": "criu-lab-slides",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node serve.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
