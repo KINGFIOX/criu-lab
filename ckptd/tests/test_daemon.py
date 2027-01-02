@@ -144,6 +144,53 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(len(self.tool.calls), 1)
         self.assertFalse(dest.path(1).exists())
 
+    def test_dangling_destination_stops_before_copy_or_final_dump(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        dest.path(2).symlink_to("missing")
+        with self.assertRaises(subprocess.CalledProcessError):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+        self.assertEqual(len(self.tool.calls), 1)
+        self.assertFalse(dest.path(1).exists())
+        self.assertEqual(os.readlink(dest.path(2)), "missing")
+
+    def test_interrupted_ancestor_is_hidden_and_source_keeps_running(self):
+        class InterruptedCopy(LocalCopy):
+            def push(self, source, target):
+                if source.name == "000002":
+                    Path(target).mkdir(exist_ok=True)
+                    shutil.copy(source / "ckptd.json", target)
+                    shutil.copy(source / "parent", target, follow_symlinks=False)
+                    raise OSError("interrupted")
+                super().push(source, target)
+
+        for _ in range(2):
+            self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        with patch("ckptd.migrate.remote_restore") as restore, self.assertRaisesRegex(OSError, "interrupted"):
+            migrate_checkpoint_assisted(self.store, self.tool, InterruptedCopy(), 100, str(dest.root))
+        restore.assert_not_called()
+        self.assertEqual(len(self.tool.calls), 2)
+        self.assertEqual(dest.sequences(), [1])
+        self.assertTrue(dest.is_restorable(1))
+        self.assertFalse(dest.is_restorable(2))
+        self.assertFalse(dest.path(2).exists())
+        self.assertTrue((dest.staging(2) / "ckptd.json").is_file())
+
+    def test_existing_ancestor_and_staging_are_never_overwritten(self):
+        self.checkpointer().checkpoint_once()
+        for name in ("000001", ".000001.partial"):
+            with self.subTest(name=name):
+                dest = CheckpointStore(Path(self.tmp.name) / "destination" / name)
+                existing = dest.root / name
+                existing.mkdir()
+                image = existing / "pages-1.img"
+                image.write_bytes(b"original")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+                self.assertEqual(len(self.tool.calls), 1)
+                self.assertEqual(image.read_bytes(), b"original")
+
     def test_previous_partial_transfer_is_not_reused(self):
         self.checkpointer().checkpoint_once()
         dest = CheckpointStore(Path(self.tmp.name) / "destination")

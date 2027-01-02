@@ -58,13 +58,19 @@ See [daemon.py](ckptd/daemon.py) for the snapshot loop, [policy.py](ckptd/policy
 
 ### Reusing a checkpoint migration destination
 
-Use a fresh, dedicated `--remote-root` for `migrate --mode checkpoint`. The
-command copies the ancestors and reserves a hidden staging directory before
-the final dump. It transfers the final `ckptd.json` with the images and
-renames the directory into place before remote restore. If the final dump
-statistics cannot be decoded, migration logs a warning and stores empty stats.
+Use a fresh, dedicated `--remote-root` for `migrate --mode checkpoint` and
+avoid concurrent writers. Before copying, migration checks the destination
+and staging names for every ancestor and the final checkpoint. An existing
+entry, including a dangling symlink, stops migration before the final dump.
+
+Each checkpoint transfers its images and `ckptd.json` into a hidden sibling
+directory. Migration renames it into place only after rsync succeeds. The
+source keeps running until all ancestors have been published and the final
+staging directory has been reserved. If the final dump statistics cannot be
+decoded, migration logs a warning and stores empty stats.
 
 An interrupted transfer can leave a hidden `.NNNNNN.partial` directory.
+Completed ancestors remain visible. Use a fresh destination for a new migration.
 If restore fails after the transfer, the completed destination copy remains
 available for inspection and retry. The source publishes its final record
 only after remote restore succeeds. Check both hosts before retrying.
@@ -94,5 +100,5 @@ or repair metadata.
 Run the isolated regression tests on Linux from this directory:
 
 ```sh
-python3 -m unittest discover -s tests -p test_store_policy.py -v
+python3 -m unittest discover -s tests -v
 ```

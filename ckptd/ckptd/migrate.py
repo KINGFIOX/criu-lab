@@ -81,19 +81,42 @@ def migrate_lazy(tool, remote, pid, local_dir, remote_dir, source_address, port)
             "downtime_bytes": tree_bytes(local_dir), "pid": new_pid}
 
 
+def _prepare_checkpoint_transfer(remote, remote_root, sequences):
+    slots = {n: (f"{remote_root}/.{n:06d}.partial", f"{remote_root}/{n:06d}")
+             for n in sequences}
+    # Check all names in one SSH call before copying anything. -e alone
+    # misses dangling symlinks, which would cause mv to fail after dump.
+    remote.run("sh", "-c", """
+        for path in "$@"; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+                echo "checkpoint destination already exists: $path" >&2
+                exit 1
+            fi
+        done
+    """, "sh", *(path for pair in slots.values() for path in pair))
+    remote.run("mkdir", "-p", "--", remote_root)
+    return slots
+
+
+def _publish_checkpoint(remote, source, stage, destination):
+    remote.push(source, stage)
+    remote.run("mv", "-T", "--", stage, destination)
+
+
 def migrate_checkpoint_assisted(store, tool, remote, pid, remote_root):
     latest = store.latest()
     if latest is None or latest.pid != pid:
         raise LookupError(f"no checkpoint chain belongs to pid {pid}")
     start = time.monotonic()
     seq = store.next_seq()
-    destination = f"{remote_root}/{seq:06d}"
-    remote.run("test", "!", "-e", destination)
-    for ancestor in reversed(store.chain(latest.seq)):
-        remote.push(store.path(ancestor), f"{remote_root}/{ancestor:06d}")
-    # Reserve a hidden sibling before stopping the source. A failed transfer
-    # must not expose a checkpoint with metadata but incomplete image files.
-    remote_stage = f"{remote_root}/.{seq:06d}.partial"
+    ancestors = store.chain(latest.seq)
+    slots = _prepare_checkpoint_transfer(remote, remote_root, [*ancestors, seq])
+    for ancestor in reversed(ancestors):
+        stage, destination = slots[ancestor]
+        remote.run("mkdir", "--", stage)
+        _publish_checkpoint(remote, store.path(ancestor), stage, destination)
+    # Reserve the final staging directory before stopping the source.
+    remote_stage, destination = slots[seq]
     remote.run("mkdir", "--", remote_stage)
     replicated = since(start)
     downtime_start = time.monotonic()
@@ -112,8 +135,7 @@ def migrate_checkpoint_assisted(store, tool, remote, pid, remote_root):
         stats = {}
     final = Checkpoint(seq=seq, kind="final", parent=latest.seq, created=created, pid=pid, stats=stats)
     store.write_metadata(final)
-    remote.push(staging, remote_stage)
-    remote.run("mv", "-T", "--", remote_stage, destination)
+    _publish_checkpoint(remote, staging, remote_stage, destination)
     new_pid = remote_restore(remote, tool, destination)
     downtime = since(downtime_start)
     downtime_bytes = tree_bytes(staging)
