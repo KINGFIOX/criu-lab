@@ -4,8 +4,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ckptd.daemon import PeriodicCheckpointer
+from ckptd.migrate import migrate_checkpoint_assisted
 from ckptd.policy import RetentionPolicy
 from ckptd.store import CheckpointStore
 
@@ -46,6 +48,16 @@ class FakeReplica:
         self.calls.append(tuple(str(a) for a in args))
 
 
+class LocalCopy:
+    """Exercise the remote filesystem steps in a temporary directory."""
+
+    def push(self, source, target):
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+
+    def run(self, *args):
+        return subprocess.run(args, check=True, capture_output=True, text=True)
+
+
 class DaemonTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -80,6 +92,79 @@ class DaemonTest(unittest.TestCase):
         self.checkpointer(pid=100).checkpoint_once()
         restarted = self.checkpointer(pid=200).checkpoint_once()
         self.assertIsNone(restarted.parent)
+
+    def test_checkpoint_migration_leaves_a_reusable_destination(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        with patch("ckptd.migrate.remote_restore", return_value=100):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+
+        self.assertTrue(dest.is_restorable(2))
+        self.assertEqual(dest.latest(), self.store.latest())
+        resumed = self.checkpointer()
+        resumed.store = dest
+        self.assertEqual(resumed.checkpoint_once().parent, 2)
+        resumed.pid = 200
+        self.assertIsNone(resumed.checkpoint_once().parent)
+
+    def test_unavailable_dump_statistics_do_not_prevent_handoff(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        with patch.object(self.tool, "dump_stats", side_effect=KeyError("dump")), \
+                patch("ckptd.migrate.remote_restore", return_value=100) as restore, \
+                self.assertLogs("ckptd.migrate", level="WARNING"):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+        restore.assert_called_once()
+        self.assertEqual(dest.latest().stats, {})
+        self.assertTrue(dest.is_restorable(2))
+
+    def test_interrupted_transfer_never_exposes_partial_final_checkpoint(self):
+        class InterruptedCopy(LocalCopy):
+            def push(self, source, target):
+                if source.name.endswith(".partial"):
+                    shutil.copy(source / "ckptd.json", target)
+                    raise OSError("interrupted")
+                super().push(source, target)
+
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        with patch("ckptd.migrate.remote_restore") as restore, self.assertRaises(OSError):
+            migrate_checkpoint_assisted(self.store, self.tool, InterruptedCopy(), 100, str(dest.root))
+        restore.assert_not_called()
+        self.assertEqual(self.store.latest().seq, 1)
+        self.assertEqual(dest.latest().seq, 1)
+        self.assertFalse(dest.path(2).exists())
+
+    def test_destination_collision_stops_before_final_dump(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        dest.path(2).mkdir()
+        with self.assertRaises(subprocess.CalledProcessError):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+        self.assertEqual(len(self.tool.calls), 1)
+        self.assertFalse(dest.path(1).exists())
+
+    def test_previous_partial_transfer_is_not_reused(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        dest.staging(2).mkdir()
+        old_image = dest.staging(2) / "pages-1.img"
+        old_image.write_bytes(b"old")
+        with self.assertRaises(subprocess.CalledProcessError):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+        self.assertEqual(len(self.tool.calls), 1)
+        self.assertEqual(old_image.read_bytes(), b"old")
+        self.assertFalse(dest.path(2).exists())
+
+    def test_failed_restore_keeps_complete_copy_for_retry(self):
+        self.checkpointer().checkpoint_once()
+        dest = CheckpointStore(Path(self.tmp.name) / "destination")
+        with patch("ckptd.migrate.remote_restore", side_effect=RuntimeError("restore failed")), \
+                self.assertRaises(RuntimeError):
+            migrate_checkpoint_assisted(self.store, self.tool, LocalCopy(), 100, str(dest.root))
+        self.assertEqual(self.store.latest().seq, 1)
+        self.assertTrue(self.store.staging(2).exists())
+        self.assertTrue(dest.is_restorable(2))
 
     def test_failed_dump_leaves_nothing_behind(self):
         with self.assertRaises(subprocess.CalledProcessError):
