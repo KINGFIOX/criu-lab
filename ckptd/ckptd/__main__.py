@@ -28,7 +28,12 @@ def run_checkpointer(args):
 
 def list_checkpoints(args):
     store = CheckpointStore(args.root)
-    for checkpoint in store.checkpoints():
+    for seq in store.sequences():
+        try:
+            checkpoint = store.get(seq)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"{seq:06d} invalid  restorable=False error={exc}")
+            continue
         created = datetime.datetime.fromtimestamp(checkpoint.created).isoformat(timespec="seconds")
         print(f"{checkpoint.seq:06d} {checkpoint.kind:8} parent={checkpoint.parent} created={created} "
               f"frozen_us={checkpoint.stats.get('frozen_time')} "
@@ -39,14 +44,24 @@ def list_checkpoints(args):
 
 def restore_checkpoint(args):
     store = CheckpointStore(args.root)
-    checkpoint = select_checkpoint(store, seq=args.seq, before=args.before)
+    try:
+        checkpoint = select_checkpoint(store, seq=args.seq, before=args.before)
+    except LookupError as exc:
+        print(f"restore: {exc}", file=sys.stderr)
+        return 1
     pid = CriuTool(args.criu_src, args.log_level).restore(store.path(checkpoint.seq))
     print(f"restored checkpoint {checkpoint.seq:06d} as pid {pid}")
     return 0
 
 
 def merge_checkpoint(args):
-    merged = compact(CheckpointStore(args.root), CriuTool(args.criu_src, args.log_level), args.seq)
+    store = CheckpointStore(args.root)
+    try:
+        store.chain(args.seq)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"merge: {exc}", file=sys.stderr)
+        return 1
+    merged = compact(store, CriuTool(args.criu_src, args.log_level), args.seq)
     print(f"checkpoint {merged.seq:06d} is now standalone")
     return 0
 

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 METADATA_NAME = "ckptd.json"
@@ -34,20 +35,66 @@ class CheckpointStore:
         return self.root / f".{seq:06d}.partial"
 
     def get(self, seq):
-        return Checkpoint(**json.loads((self.path(seq) / METADATA_NAME).read_text()))
+        path = self.path(seq) / METADATA_NAME
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ValueError(f"{path}: unexpected symlink")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (IsADirectoryError, UnicodeDecodeError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        try:
+            checkpoint = Checkpoint(**json.loads(text))
+            if type(checkpoint.seq) is not int or checkpoint.seq != seq:
+                raise ValueError("sequence does not match directory")
+            parent = checkpoint.parent
+            if parent is not None and (type(parent) is not int or not 0 < parent < seq):
+                raise ValueError("invalid parent sequence")
+            if not isinstance(checkpoint.kind, str) or type(checkpoint.pid) is not int:
+                raise ValueError("invalid kind or pid")
+            if not isinstance(checkpoint.stats, dict):
+                raise ValueError("invalid stats")
+            if type(checkpoint.created) not in (float, int):
+                raise ValueError("invalid creation time")
+            # list must be able to render the stored timestamp.
+            datetime.fromtimestamp(checkpoint.created)
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        self._check_parent(checkpoint)
+        return checkpoint
+
+    def _check_parent(self, checkpoint):
+        # CRIU follows the link, while retention follows the metadata.
+        # Require both views to agree before trusting either of them.
+        link = self.path(checkpoint.seq) / "parent"
+        if checkpoint.parent is None:
+            if os.path.lexists(link):
+                raise ValueError(f"{link}: unexpected parent")
+            return
+        target = self.path(checkpoint.parent)
+        try:
+            matches = link.is_symlink() and link.samefile(target)
+        except OSError as exc:
+            raise ValueError(f"{link}: {exc}") from exc
+        if not matches:
+            raise ValueError(f"{link}: expected a link to {target}")
+
+    def sequences(self):
+        return sorted(int(entry.name) for entry in self.root.iterdir()
+                      if entry.name.isdecimal() and entry == self.path(int(entry.name))
+                      and (entry.is_symlink() or entry.is_dir()))
 
     def checkpoints(self):
-        return [self.get(int(entry.name)) for entry in sorted(self.root.iterdir())
-                if entry.name.isdigit() and (entry / METADATA_NAME).is_file()]
+        # Retention and deletion require a complete view of dependencies.
+        return [self.get(seq) for seq in self.sequences()]
 
     def latest(self):
         found = self.checkpoints()
         return found[-1] if found else None
 
     def next_seq(self):
-        used = [int(entry.name.lstrip(".")[:6]) for entry in self.root.iterdir()
-                if entry.name.lstrip(".")[:6].isdigit()]
-        return max(used, default=0) + 1
+        # Six digits is a minimum width. Include .<seq>.partial and merge work.
+        stems = (entry.name.lstrip(".").partition(".")[0] for entry in self.root.iterdir())
+        return 1 + max((int(s) for s in stems if len(s) >= 6 and s.isdecimal()), default=0)
 
     def commit(self, checkpoint):
         staging = self.staging(checkpoint.seq)
@@ -69,14 +116,10 @@ class CheckpointStore:
 
     def is_restorable(self, seq):
         try:
-            seqs = self.chain(seq)
+            self.chain(seq)
         except (FileNotFoundError, ValueError):
             return False
-        for child, parent in zip(seqs, seqs[1:]):
-            link = self.path(child) / "parent"
-            if not link.is_symlink() or link.resolve() != self.path(parent).resolve():
-                return False
-        return not os.path.lexists(self.path(seqs[-1]) / "parent")
+        return True
 
     def replace_with_merged(self, seq, merged_dir):
         original = self.get(seq)

@@ -22,11 +22,18 @@ class RetentionPolicy:
 
 
 def select_checkpoint(store, seq=None, before=None):
-    for checkpoint in reversed(store.checkpoints()):
-        if seq is not None and checkpoint.seq != seq:
+    candidates = [seq] if seq is not None else reversed(store.sequences())
+    for candidate in candidates:
+        try:
+            checkpoint = store.get(candidate)
+        except (FileNotFoundError, ValueError) as exc:
+            if seq is not None:
+                raise LookupError(f"cannot read checkpoint {seq:06d}: {exc}") from exc
             continue
         if before is not None and checkpoint.created > before:
             continue
         if store.is_restorable(checkpoint.seq):
             return checkpoint
+    if seq is not None:
+        raise LookupError(f"checkpoint {seq:06d} is not restorable under the requested constraints")
     raise LookupError("no restorable checkpoint matches the request")
