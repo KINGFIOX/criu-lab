@@ -77,6 +77,24 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.remove(1)
 
+    def test_indirect_link_cannot_hide_a_dependency_from_retention(self):
+        add_checkpoint(self.store, 1)
+        add_checkpoint(self.store, 2, parent=1)
+        add_checkpoint(self.store, 3, parent=1)
+        link = self.store.path(3) / "parent"
+        for target in ("../000002/parent", "../000002/../000001"):
+            with self.subTest(target=target):
+                link.unlink()
+                link.symlink_to(target)
+                self.assertTrue(link.samefile(self.store.path(1)))
+                self.assertFalse(self.store.is_restorable(3))
+                self.assertEqual(select_checkpoint(self.store).seq, 2)
+                with self.assertRaises(ValueError):
+                    RetentionPolicy(1, 3).doomed(self.store)
+                with self.assertRaises(ValueError):
+                    self.store.remove(2)
+                self.assertTrue(self.store.path(2).exists())
+
     def test_unresolvable_parent_with_matching_normalized_path(self):
         add_checkpoint(self.store, 1)
         add_checkpoint(self.store, 2, parent=1)
@@ -144,13 +162,44 @@ class DamagedStoreTest(unittest.TestCase):
                 self.meta.write_text(json.dumps({**valid, **fields}))
                 self.assertEqual(select_checkpoint(self.store).seq, 1)
 
-    def test_list_shows_bad_record_and_dependent(self):
+    def assert_damage_is_isolated(self):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(main(["list", "--root", str(self.store.root)]), 0)
         self.assertRegex(output.getvalue(), r"000001 .*restorable=True")
         self.assertRegex(output.getvalue(), r"000002 .*restorable=False.*ckptd.json")
         self.assertRegex(output.getvalue(), r"000003 .*restorable=False")
+        self.assertEqual(select_checkpoint(self.store).seq, 1)
+        self.assertEqual(select_checkpoint(self.store, before=2.5).seq, 1)
+        self.assertEqual(select_checkpoint(self.store, seq=1).seq, 1)
+        with self.assertRaisesRegex(LookupError, "000002"):
+            select_checkpoint(self.store, seq=3)
+        with self.assertRaises(ValueError):
+            self.store.remove(1)
+
+    def test_list_shows_bad_record_and_dependent(self):
+        self.assert_damage_is_isolated()
+
+    def test_unreadable_metadata_is_isolated_even_when_running_as_root(self):
+        read_text = Path.read_text
+
+        def deny_one(path, *args, **kwargs):
+            if path == self.meta:
+                raise PermissionError("permission denied")
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny_one):
+            self.assert_damage_is_isolated()
+
+    def test_excessive_json_nesting_is_isolated(self):
+        self.meta.write_text("[" * 20000 + "]" * 20000)
+        self.assert_damage_is_isolated()
+
+    def test_checkpoint_directory_replaced_by_file_is_isolated(self):
+        self.meta.unlink()
+        self.meta.parent.rmdir()
+        self.meta.parent.touch()
+        self.assert_damage_is_isolated()
 
     def test_bad_request_does_not_invoke_criu(self):
         error = io.StringIO()

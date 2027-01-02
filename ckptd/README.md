@@ -75,15 +75,17 @@ matching metadata from the original source after verifying the images.
 
 ## Damaged checkpoint metadata
 
-If checkpoint 3 depends on 2 and `000002/ckptd.json` is missing or malformed,
+If checkpoint 3 depends on 2 and `000002/ckptd.json` is missing, unreadable or malformed,
 `list` shows the error for 2 and marks both 2 and 3 as `restorable=False`.
 The default restore and `--before` can still select an eligible independent
 checkpoint 1. An explicit `--seq 2` or `--seq 3` fails without invoking CRIU.
 Check the reported sequence when restoring after a failure.
 
-The recorded parent must be an earlier checkpoint and the actual `parent`
-symlink must resolve to that directory. A standalone checkpoint must have
-no parent link. Manual merge checks the selected chain before calling CRIT.
+The recorded parent must be an earlier checkpoint. The child's `parent` symlink
+must use the direct relative path that ckptd writes, such as `../000002` when
+the parent is checkpoint 2. Absolute links and detours through other directories are
+rejected because relocation or pruning can break them. A standalone checkpoint
+must have no parent link. Manual merge checks the selected chain before calling CRIT.
 Operations that need the full inventory, including periodic retention and
 removal, stop on a missing or malformed record or a parent mismatch to avoid
 discarding an unknown dependency. These checks do not validate image contents

@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import stat
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -37,13 +38,12 @@ class CheckpointStore:
 
     def get(self, seq):
         path = self.path(seq) / METADATA_NAME
-        if path.parent.is_symlink() or path.is_symlink():
-            raise ValueError(f"{path}: unexpected symlink")
         try:
+            if not stat.S_ISDIR(path.parent.lstat().st_mode):
+                raise ValueError("expected a checkpoint directory")
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("expected a regular metadata file")
             text = path.read_text(encoding="utf-8")
-        except (IsADirectoryError, UnicodeDecodeError) as exc:
-            raise ValueError(f"{path}: {exc}") from exc
-        try:
             checkpoint = Checkpoint(**json.loads(text))
             if type(checkpoint.seq) is not int or checkpoint.seq != seq:
                 raise ValueError("sequence does not match directory")
@@ -58,31 +58,35 @@ class CheckpointStore:
                 raise ValueError("invalid creation time")
             # list must be able to render the stored timestamp.
             datetime.fromtimestamp(checkpoint.created)
-        except (TypeError, ValueError, OverflowError, OSError) as exc:
+        except FileNotFoundError:
+            raise
+        except (TypeError, ValueError, OverflowError, OSError, RecursionError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         self._check_parent(checkpoint)
         return checkpoint
 
     def _check_parent(self, checkpoint):
-        # CRIU follows the link, while retention follows the metadata.
-        # Require both views to agree before trusting either of them.
         link = self.path(checkpoint.seq) / "parent"
-        if checkpoint.parent is None:
-            if os.path.lexists(link):
-                raise ValueError(f"{link}: unexpected parent")
-            return
-        target = self.path(checkpoint.parent)
         try:
-            matches = link.is_symlink() and link.samefile(target)
+            if checkpoint.parent is None:
+                try:
+                    link.lstat()
+                except FileNotFoundError:
+                    return
+                raise ValueError(f"{link}: unexpected parent")
+            target = self.path(checkpoint.parent)
+            # Resolving to the right inode today is insufficient. A detour
+            # through another snapshot breaks when retention removes it.
+            expected = f"../{target.name}"
+            if os.readlink(link) != expected or not stat.S_ISDIR(target.lstat().st_mode):
+                raise ValueError(f"{link}: expected a direct link to {expected}")
         except OSError as exc:
             raise ValueError(f"{link}: {exc}") from exc
-        if not matches:
-            raise ValueError(f"{link}: expected a link to {target}")
 
     def sequences(self):
+        # Include occupied slots even if a directory was replaced by a file.
         return sorted(int(entry.name) for entry in self.root.iterdir()
-                      if entry.name.isdecimal() and entry == self.path(int(entry.name))
-                      and (entry.is_symlink() or entry.is_dir()))
+                      if entry.name.isdecimal() and entry == self.path(int(entry.name)))
 
     def checkpoints(self):
         # Retention and deletion require a complete view of dependencies.
