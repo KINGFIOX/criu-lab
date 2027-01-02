@@ -68,13 +68,19 @@
 				<section>
 					<div class="pad">
 						<div class="kicker"><span class="idx">02</span>CRIU · Checkpoint/Restore In Userspace</div>
-						<h2 class="title">给 Nginx 做检查点，只保存 master 进程够吗？</h2>
-						<p>CRIU 是 Linux 用户态工具。它能保存一棵进程树（<code>pstree</code>）的运行状态，再从检查点恢复，让程序接着运行。</p>
+						<h2 class="title">checkpoint restore in userspace</h2>
+						<p> criu 在 linux 用户态, 给 "程序" 保存/恢复 checkpoint.
+							一个 "程序" 可以包括很多个进程, 如 nginx. </p>
+						<p>
+							criu 项目组希望做到的是: 一个程序能打上快照, 并可随时恢复,
+							打快照/恢复快照, 程序的状态是连续的.
+						</p>
+						<p> 一个运行时的 "程序", 通过一颗 pstree 来界定.
+						</p>
 						<div class="cols stretch g20">
 							<div class="card">
-								<h3>一个 Nginx 服务由多个进程协作</h3>
-								<svg viewBox="0 0 500 158" style="display:block;width:100%" role="img"
-									aria-label="Nginx master 管理两个处理请求的 worker">
+								<h3>以 Nginx 为例</h3>
+								<svg viewBox="0 0 500 158" style="display:block;width:100%" role="img">
 									<path d="M250 49 V77 M125 102 V77 H375 V102" fill="none" stroke="#50768a"
 										stroke-width="2" />
 									<rect x="110" y="2" width="280" height="48" rx="6" fill="#143d55" />
@@ -88,26 +94,30 @@
 										<text x="375" y="133">worker 2 · 处理请求</text>
 									</g>
 								</svg>
-								<p style="margin:10px 0 0">只恢复 master 会丢掉 worker 正在处理的请求。只恢复一个 worker，也无法还原整个服务当时的状态。
-								</p>
+								<p> </p>
 							</div>
 							<div class="card acc">
-								<h3>单看一个 worker，要保存什么？</h3>
-								<p>沿用 OSTEP 的视角，把进程看作一台抽象的机器。</p>
+								<h3>如果要保存一个进程, 都需要保存什么 ?</h3>
+								<p>以 os 3 easy piece 的视角, 把进程看作一台抽象的机器(状态机). </p>
 								<ul style="margin-bottom:0">
-									<li><b>寄存器</b>记录线程执行到哪条指令、栈顶在哪里。</li>
-									<li><b>内存</b>保存调用栈、堆和还没处理完的请求数据。</li>
-									<li><b>文件描述符（fd）</b>关联监听套接字、日志文件等对象。恢复时还要重建这些关联。</li>
+									<li>寄存器</li>
+									<li>内存</li>
+									<li>文件句柄(fds) 等与外界交互的状态 </li>
 								</ul>
+								<small>
+									但是对于一个父进程来说, 他的状态可能还包括子进程的状态
+								</small>
 							</div>
 						</div>
-						<div class="takeaway">要让整个服务接着运行，除了保存<b>每个进程的状态</b>，还要保留它们的<b>父子关系和共享资源</b>。</div>
 					</div>
 					<aside class="notes">
-						<p><b>【主线必讲 · 约 35 秒 · 累计 1:35】</b></p>
-						<p>CRIU 在用户态做检查点和恢复。拿 Nginx 来说，master 管理 worker，真正处理请求的是 worker。只存 master，正在处理的请求就丢了。只存一个
-							worker，也恢复不了整个服务。所以要保存整棵进程树。</p>
-						<p>再看一个 worker。按 OSTEP 的说法，把进程想成一台抽象的机器。寄存器记着执行到哪，内存里有请求数据，还得记住每个 fd 连着哪个文件或套接字。</p>
+						<p> 这里的 in userspace 的意思是: criu 是单纯的使用系统调用,
+							或者用 procfs 之类的内核提供给用户的机制, 实现的 对 pstree 的保存和恢复,
+							他用了许多技巧, 但是没有用 ebpf 之类 hook 或者 修改内核的机制
+						</p>
+						<p> 这里说, 父进程的状态, 可能还包括子进程的状态,
+							比方说一个父进程 dump/restore 了以后, 他肯定不希望自己的子进程莫名其妙的出现 "pid" 的漂移之类的情况
+						</p>
 						<p><b>操作提示：</b>按 <b>↓</b> 进入 2.2，看 CRIU 如何保存和恢复这些状态。</p>
 					</aside>
 				</section>
@@ -121,32 +131,24 @@
 							<div class="card">
 								<h3><span class="tag">criu dump</span>暂停进程树，保存现场</h3>
 								<ol class="dense">
-									<li><b>暂停所有线程。</b>从 master 出发，沿 <code>/proc</code> 找到各个 worker，用 <code>ptrace</code>
-										暂停它们，避免采集时状态继续变化。</li>
-									<li><b>读取进程状态。</b>读取寄存器和内存映射。需要在目标进程内执行的操作，由注入的一小段代码（<code>parasite</code>）完成。</li>
-									<li><b>写入镜像目录。</b>保存内存页、进程树和 fd 信息，记下哪些 fd 指向同一个内核对象。</li>
+									<li>"The World": 利用 procfs 从 pstree root 出发, foreach 每个 children, 用 ptrace 暂停所有进程
+									</li>
+									<li>读取进程状态 </li>
+									<li>将读取到的状态写入到目录的 xxx.img 中 </li>
 								</ol>
 							</div>
 							<div class="card acc">
 								<h3><span class="tag">criu restore</span>重建进程树，恢复执行</h3>
 								<ol class="dense">
-									<li><b>重建父子关系。</b>读取进程树信息，用 <code>fork</code> / <code>clone</code> 重新创建 master 和各个
-										worker。</li>
-									<li><b>接回共享资源。</b>例如两个 worker 原来共用一个监听套接字，恢复后各自的 fd 仍要指向同一个套接字。</li>
-									<li><b>回到原来的执行位置。</b>恢复代码重建地址空间、装回内存页，最后通过 <code>rt_sigreturn</code> 恢复寄存器。</li>
+									<li>重建父子关系: 读取进程树信息, 用 clone 重新创建 pstree root 和各个 children. </li>
+									<li>重新对接共享资源: 比方说两个 children 原来共用一个 socket, 恢复后各自的 fd 仍要指向同一个 socket. </li>
+									<li>恢复到 dump 时的上下文: 恢复共享资源, vm 以后, 通过 rt_sigreturn 恢复 regs </li>
 								</ol>
 							</div>
 						</div>
-						<div class="takeaway"><b>为什么要一起暂停？</b>
-							假如先保存空管道，再让写端写入消息，最后才保存写端的执行状态，就可能出现“发送方已经发了，恢复后却找不到消息”的情况。</div>
-					</div>
-					<aside class="notes">
-						<p><b>【主线必讲 · 约 35 秒 · 累计 2:10】</b></p>
-						<p>如果刚保存完空管道，写端又发了条消息，这时才保存写端的状态，消息就可能漏掉。所以 dump 先用 ptrace 暂停整棵进程树，再把寄存器、内存和 fd 的共享关系写进镜像。</p>
-						<p>restore 先按原来的父子关系创建进程。比如两个 worker 原来共用一个监听套接字，就得把它们的 fd 接回同一个对象。最后装回内存，通过 rt_sigreturn
-							恢复寄存器，程序就能从原来的位置接着跑。</p>
-						<p><b>操作提示：</b>直接按 <b>→</b> 跳过 2.3–2.9 备查页，进 3.1。</p>
-					</aside>
+						<aside class="notes">
+							<p>操作提示: 直接按 <b>→</b> 跳过 2.3–2.9 备查页，进 3.1。</p>
+						</aside>
 				</section>
 
 				<!-- 2.3 CRIU 端到端架构与核心命令选项（备查） -->
@@ -474,7 +476,8 @@ def dump_pages(ctl, spans, pages_fd, pagemap):
 									</tbody>
 								</table>
 								<p class="tiny" style="margin-top:2px">注：对照论文表 A.1 简化视图；实际源码正常路径还包含
-									<code>PREPARE_NAMESPACES</code> 阶段。</p>
+									<code>PREPARE_NAMESPACES</code> 阶段。
+								</p>
 							</div>
 							<div style="display:flex; flex-direction:column; gap:8px">
 								<pre class="code xdense"><code data-trim data-line-numbers="2-4,6-10" class="language-python">
@@ -493,9 +496,11 @@ def restore_finish_stage(e, stage):
 									<h3><span class="tag">并发与会话要点</span></h3>
 									<ul class="xdense" style="margin-bottom:0">
 										<li><b>防丢唤醒</b>：先设计数再改 <code>start</code>；<code>futex_wait</code> 内核原子比对
-											<code>expected == stage</code></li>
+											<code>expected == stage</code>
+										</li>
 										<li><b>独立会话边界</b>：后台服务宜先 <code>setsid()</code> 脱离控制终端，否则跨环境恢复需
-											<code>--shell-job</code></li>
+											<code>--shell-job</code>
+										</li>
 									</ul>
 								</div>
 							</div>
@@ -601,13 +606,15 @@ def __export_restore_task(args):
 									<h3><span class="tag">边界实验 A</span>同一 guest 阻塞恢复：inode 可变，语义守恒</h3>
 									<p style="margin-bottom:0">恢复后检查 <code>/proc/&lt;pid&gt;/syscall</code> 与
 										<code>fd/</code>：进程继续阻塞在 <code>read</code>、fd 号与读写配对不变，但内核分配了新管道
-										<code>inode</code>；向写端写 1 字节立即唤醒并响应 <code>get=100, add=101</code>。</p>
+										<code>inode</code>；向写端写 1 字节立即唤醒并响应 <code>get=100, add=101</code>。
+									</p>
 								</div>
 								<div class="card compact hot">
 									<h3><span class="tag">边界实验 B</span>共享库升级：末尾追加 1 字节即拒恢复</h3>
 									<p style="margin-bottom:0">目标加载 <code>math.so</code>（<code>899,456 B</code>）后
 										<code>dump -R</code>；试验 guest 末尾追加 1 字节变为 <code>899,457 B</code>，CRIU
-										<b>因长度校验失败拒绝恢复</b>；换回原版后成功恢复并算得 <code>sqrt(100)=10</code>。</p>
+										<b>因长度校验失败拒绝恢复</b>；换回原版后成功恢复并算得 <code>sqrt(100)=10</code>。
+									</p>
 								</div>
 							</div>
 						</div>
@@ -631,21 +638,26 @@ def __export_restore_task(args):
 				<!-- 3.1 增量 dump 的动机与范围（主线必讲 · 0:30） -->
 				<section>
 					<div class="pad">
-						<div class="kicker"><span class="idx">03</span>核心工作一 · 增量检查点</div>
-						<h2 class="title">每次都做全量 dump，哪些数据会被反复写入？</h2>
-						<p>假设一个进程有 <b>1 GiB</b> 的内存页需要保存，两次采样之间只改写了 <b>10 MiB</b>。再做一次全量 dump，就会重复写入 <b>1014
-								MiB</b>，既占磁盘，也可能拉长转储时间。</p>
+						<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge</div>
+						<h2 class="title"> full dump ? diff dump ? </h2>
+						<p>比方说一个进程有 1GB 的 vm 需要 dump, 但是在两次 dump 之间只改了 10 MB. 再做一次全量 dump, 就会重复写入 1014
+							MB, 既占磁盘, 又拉长 dump 的时间. 解决方法是: 只 dump diff 的部分</p>
 						<div class="cols stretch g20">
 							<div class="card">
-								<h3>每轮完整保存哪些状态？</h3>
-								<p>进程树、寄存器、fd 等元数据通常比内存页小得多。每轮直接记录当时的状态，恢复时无需逐轮拼出这些信息。</p>
+								<h3> 一个进程, 哪些部分需要 full dump ? </h3>
+								<p>pstree, regs, fd 等 meta data 通常比内存页小得多, 直接 full dump 即可.
+									criu restore 的时候, 用最新的 meta data 即可. </p>
 							</div>
 							<div class="card acc">
-								<h3>哪些状态适合做增量？</h3>
-								<p>内存页通常占大头。首轮保存全部所需的页，下一轮只写入变化的页。本例只需写 <b>10 MiB</b> 页数据，其余页引用上一轮。</p>
+								<h3> 内存需要 diff dump </h3>
+								<p>首轮 full dump 全部所需的页, 后面只需 diff dump 即可</p>
 							</div>
 						</div>
-						<p class="small" style="margin:12px 0">复用未变数据的思路也见于 libvirt 管理的虚拟机磁盘外部快照，以及 Btrfs、ZFS 的文件系统快照。
+						<p class="small" style="margin:12px 0">
+							diff dump 挺常见的: git; libvirt 管理的 virtual machine snapshot; btrfs, zfs 的 snapshot.
+						</p>
+						<p>
+							下面是 criu 的 diff dump 的命令行参数
 						</p>
 						<div class="flow">
 							<div class="box"><b>criu dump -R</b>转储后让进程继续运行</div>
@@ -656,21 +668,17 @@ def __export_restore_task(args):
 						</div>
 					</div>
 					<aside class="notes">
-						<p><b>【主线必讲 · 约 30 秒 · 累计 2:40】</b></p>
-						<p>假设一个 G 的内存只改了十兆。每次都全量保存，重复写入既占磁盘又费时间。像虚拟机和文件系统快照一样，我们可以复用没变的数据。</p>
-						<p>CRIU 每轮照常保存寄存器、fd 等元数据，只给内存页做增量。没变的页引用上一轮。那上一轮还能删吗？</p>
-						<p><b>操作提示：</b>按 <b>↓</b> 进入 3.2。</p>
-						<p><b>答疑备查（不计入口播）</b> 例子假设映射不变，忽略元数据、压缩和其他开销。-R 即 --leave-running，单独使用不会启用增量。首轮启用
-							--track-mem，后续轮次再指定 --prev-images-dir。快照类比仅指复用未变数据，各系统的删除规则不同。</p>
+						<p> 需要注意的是: criu dump 默认会在 dump 的同时, 杀死进程, 如果不希望 杀死进程, 就需要使用这个 criu dump -R </p>
+						<p><b>操作提示：</b>=按 <b>↓</b> 进入 3.2。</p>
 					</aside>
 				</section>
 
 				<!-- 3.2 为什么不能直接删除父目录（主线必讲 · 0:25） -->
 				<section>
 					<div class="pad">
-						<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 离线镜像合并</div>
-						<h2 class="title">只想保留第 3 轮，为什么第 1、2 轮都不能删？</h2>
-						<p style="margin:16px 0 6px"><b>假设有一页从第 1 轮开始就没变过。</b>恢复第 3 轮时，这页要去哪找？</p>
+						<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge</div>
+						<h2 class="title">对于 diff dump, 我们不能删除依赖项 </h2>
+						<p style="margin:16px 0 6px">对于一个进程来说, 假设有一个 page 从第 1 轮开始就没变过. 恢复第 3 轮时，这页要去哪找 ? </p>
 						<div class="flow">
 							<div class="box hot"><b>第 3 轮 · 增量</b>这一页引用第 2 轮</div>
 							<div class="arw txt">查父目录 →</div>
@@ -678,19 +686,16 @@ def __export_restore_task(args):
 							<div class="arw txt">继续查找 →</div>
 							<div class="box ok"><b>第 1 轮 · 全量</b>在这里读到页数据</div>
 						</div>
-						<p class="small">第 3 轮直接依赖第 2 轮，间接依赖第 1
-							轮。沿父链找全这些依赖，就是求依赖关系的<b>传递闭包</b>。在依赖关系不变时，<b>其中任何一个目录都不能删。</b></p>
-						<div class="takeaway"><b>怎样让第 3 轮独立？</b> <code>criu restore</code> 沿父链找到页数据，恢复进程。我们实现的
-							<code>crit merge</code> 把这些页补进新目录，生成独立检查点，<b>无需启动进程</b>。</div>
+						<p class="small">第 3 轮依赖第 2 轮, 而第 2 轮又依赖第 1 轮.
+							沿父链找全这些依赖，就是求依赖关系的 传递闭包. 在依赖关系不变的情况下, 其中任何一个 checkpoint 都不能删. </p>
+						<div class="takeaway">
+							我们实现了 crit merge 命令 (效果类似于 git squash): 先计算传递闭包, 再将传递闭包里所有的 checkpoints
+							merge 为 一个 checkpoint. 这个效果类似于 criu restore, 因为 criu restore 肯定也是需要计算传递闭包,
+							得到最新的虚拟内存, 最后恢复进程的. 只不过 crit merge 是 offline 的, 他不会重启进程.
+						</div>
 					</div>
 					<aside class="notes">
-						<p><b>【主线必讲 · 约 25 秒 · 累计 3:05】</b></p>
-						<p>这一页从第 1 轮起就没变过。第 3 轮指向第 2 轮，再指向第 1 轮。直接和间接依赖都得留，这就是传递闭包。</p>
-						<p>我们的 merge 和 restore 都沿父链找页。restore 把进程恢复起来，merge 把页补进新目录，不启动进程。下面看四页的例子。</p>
 						<p><b>操作提示：</b>按 <b>↓</b> 进 3.3。</p>
-						<p><b>答疑备查（不计入口播）</b> 每轮都保存当前的进程树、寄存器和 fd 信息，增量主要发生在内存页。用 --track-mem 启用 soft-dirty 跟踪，后续用
-							--prev-images-dir 指定父目录，parent 软链接指向它。dedup 可对父层被覆盖的旧页打洞，但仍保留父链。离线合并只读镜像文件。对进程或匿名共享内存，各层按
-							pagemap 头部的 pages_id 找到对应的 pages-&lt;id&gt;.img。进程按虚址查找，共享内存按对象内偏移查找。</p>
 					</aside>
 				</section>
 
@@ -698,7 +703,7 @@ def __export_restore_task(args):
 				<section>
 					<div class="pad">
 						<div class="kicker"><span class="idx">03</span>核心工作一 · crit merge 离线镜像合并</div>
-						<h2 class="title">三层四页追踪：偏移错位 + 跨层区间分裂</h2>
+						<h2 class="title">从一个具体例子看 crit merge</h2>
 						<table class="pgrid">
 							<thead>
 								<tr>
@@ -736,7 +741,7 @@ def __export_restore_task(args):
 									<td class="stream">[F]（1 页，偏移 0）</td>
 								</tr>
 								<tr>
-									<td class="lbl"><b>合并第 3 层输出</b></td>
+									<td class="lbl"><b> 🍥 合并第 3 层输出 🍥 </b></td>
 									<td class="p-out">A</td>
 									<td class="p-out">E</td>
 									<td class="p-out">F</td>
@@ -745,31 +750,20 @@ def __export_restore_task(args):
 								</tr>
 							</tbody>
 						</table>
-						<p class="tiny" style="margin:2px 0 6px">索引 <code>pagemap</code>
-							记录每段页的来源。<b>↑父</b>（<code>PE_PARENT</code>）表示去父层找，在本层 <code>pages</code> 中占 0
-							B。<b>A–F</b>（<code>PE_PRESENT</code>）表示数据存在本层，每页 4 KiB。</p>
-						<div class="cols stretch g20">
-							<div class="card compact acc">
-								<h3><span class="tag">难点 1</span>虚拟页号 ≠ 文件偏移</h3>
-								<p style="margin-bottom:0">第 3 层的页 2（<b>F</b>）前两页皆为 <span class="m">↑父</span>（0 B），因此
-									<b>F</b> 位于本层 <span class="m">pages</span> 文件<b>偏移 0</b>；每层必须按各自实存页独立计算偏移。</p>
-							</div>
-							<div class="card compact hot">
-								<h3><span class="tag">难点 2</span>跨层区间划分不一致（区间分裂）</h3>
-								<p style="margin-bottom:0">第 3 层页 0–1 是一条连续 2 页父引用 <span class="m">[0x1000,
-										0x3000)</span>；追到第 2 层被劈成两半：<b>0x1000</b> 仍是 <span class="m">↑父</span>（继续追第 1 层拿
-									<b>A</b>），<b>0x2000</b> 却是第 2 层实存 <b>E</b>！</p>
-							</div>
-						</div>
+						<p>
+							criu 的 checkpoint 中, 有一对一的 pagemap-N.img 和 pages-N.img .
+							其中 pagemap-N.img 是一张表, 每个表项是 (vaddr, nr_pages, flags) 三元组.
+							pages-N.img 对应着 vaddr 开始的 nr_pages 页内存.
+							其中 flags 有一个 bit field, 用于区分 PE_PARENT 和 PE_PRESENT.
+						</p>
+
+						<p>
+							上图中, <b>↑父</b> (PE_PARENT) 表示去父层找, 在本层 pages-N.img 中占 0 byte.
+							A~F (PE_PRESENT), 表示数据存在本层, 每页 4 KB.
+						</p>
+
 					</div>
 					<aside class="notes">
-						<p><b>【主线必讲 · 约 60 秒 · 累计 4:05】</b></p>
-						<p>刚才一直没变的就是 A。每层用 <code>pagemap</code> 记录去哪找页，用 <code>pages</code>
-							存实际数据。字母代表本层实存的页，向上的箭头表示去父层找。第 1 层存 A、B、C、D；第 2 层改了页 1 为 E；第 3 层改了页 2 为 F。</p>
-						<p>合并第 3 层时：第一，F 虽在 <code>0x3000</code>，前两页皆为 <code>PE_PARENT</code>，所以 F 躺在文件偏移 0。第二，看前两页
-							<code>[0x1000, 0x3000)</code>，它们在第 3 层是一条连续 2 页的父引用；追到第 2 层时，<code>0x1000</code> 仍是
-							<code>PE_PARENT</code>（要继续追第 1 层拿 A），而 <code>0x2000</code> 在第 2 层直接拿到
-							E——一条连续请求被劈成两段不同来源！最后绿色行输出 <code>[A, E, F, D]</code> 并合并为 1 条 4 页区间。</p>
 						<p><b>操作提示：</b>直接按 <b>↓</b> 进入 3.4。</p>
 					</aside>
 				</section>
@@ -946,7 +940,8 @@ def resolve_range(layer, start, end, out):
 						<div class="kicker"><span class="idx">04</span>核心工作二 · ckptd 周期检查点管理</div>
 						<h2 class="title">如何让进程像游戏一样自动存档？</h2>
 						<p>手动存档要在 Shell 里执行 <code>criu dump</code>，读档用 <code>criu restore</code>。我们写了
-							<b>ckptd</b>，让它按设定的时间间隔自动保存进程状态。</p>
+							<b>ckptd</b>，让它按设定的时间间隔自动保存进程状态。
+						</p>
 						<div class="cols stretch g20">
 							<div class="card">
 								<h3>为什么用增量存档？</h3>
@@ -1021,7 +1016,8 @@ def resolve_range(layer, start, end, out):
 									B(u)
 								</div>
 								<p style="margin-bottom:0">第 4 轮实测仍留 4 个目录，立即可删
-									<code>R<sub>now</sub> = ∅</code>；若合并物化增大了叶层体积，公式表明总占用会先升后降。</p>
+									<code>R<sub>now</sub> = ∅</code>；若合并物化增大了叶层体积，公式表明总占用会先升后降。
+								</p>
 							</div>
 						</div>
 					</div>
@@ -1151,7 +1147,8 @@ def checkpoint_round(store, pid, K, D):
 							</tbody>
 						</table>
 						<p class="tiny" style="margin:2px 0 8px">* 注：第 4 轮的 87,574 μs 仅反映原始增量转储的冻结时间，不含随后离线执行的
-							<code>crit merge</code> 耗时。</p>
+							<code>crit merge</code> 耗时。
+						</p>
 						<div class="cols c4555 g20">
 							<div>
 								<pre class="code xdense"><code data-trim data-line-numbers="2-6" class="language-python">
@@ -1287,7 +1284,8 @@ doomed = all_nodes - keep   # 逆序安全回收
 										<tr>
 											<td><code>criu.spec</code></td>
 											<td><code>criu</code> / <code>criu-devel</code> / <code>criu-ns</code> /
-												<code>criu-help</code></td>
+												<code>criu-help</code>
+											</td>
 											<td>CRIU 二进制、共享库、头文件、命名空间辅助与文档</td>
 										</tr>
 										<tr class="okrow">
@@ -1394,7 +1392,8 @@ doomed = all_nodes - keep   # 逆序安全回收
 								<ul class="xdense" style="margin-bottom:0">
 									<li>光看“退出码=0、PID 活着”远远不够（页错位或选错版本都会漏报）</li>
 									<li><code>mpc</code> 默认 2 个 worker，边改私有页边维护期望值与进度
-										<code>generation</code>，恢复后核验页首、共享内存与管道</li>
+										<code>generation</code>，恢复后核验页首、共享内存与管道
+									</li>
 									<li>四组恢复 PID 皆为 1001，靠单调递进的 <code>generation</code> 精确区分版本</li>
 								</ul>
 							</div>
@@ -1409,10 +1408,12 @@ doomed = all_nodes - keep   # 逆序安全回收
 						<p>最后用三层实测回答三个问题。第一，<b>合并读错页了吗？</b>三层四页枚举 16×16=256 种组合，累计核对 4 MiB 全部 0 偏差，8 项异常回归全过。</p>
 						<p>第二，<b>合并后真的脱离父链了吗？</b>为防假通过，我们写了自校验多进程程序 <code>mpc</code>，默认 2 个 worker，所以表里每格两个数字分别是各自的
 							<code>generation</code> 进度，恢复后自检页、共享内存和管道。最核心一组是只把合并目录 <code>000003</code> 传到独立启动的 Kata
-							虚拟机新内核（0 个祖先目录），仍以 PID 1001 复活并两次 PASS。</p>
+							虚拟机新内核（0 个祖先目录），仍以 PID 1001 复活并两次 PASS。
+						</p>
 						<p>第三，<b>多点回收与回滚准吗？</b>五轮实测验证了 4→2 延迟回收；独立回滚实验虽然 PID 都是 1001，但 <code>generation</code> 顺序清楚对应
 							<code>000001</code>、<code>000002</code>、<code>000005</code>。另在单次对照中观测到多轮
-							<code>pre-dump</code> 写页近翻倍而冻结未缩短，细节在下方备查页。</p>
+							<code>pre-dump</code> 写页近翻倍而冻结未缩短，细节在下方备查页。
+						</p>
 						<p><b>操作提示：</b>直接按 <b>→</b> 跳过 5.2–5.7 备查页，进 6.1 总结收尾。</p>
 					</aside>
 				</section>
@@ -1440,7 +1441,8 @@ doomed = all_nodes - keep   # 逆序安全回收
 											<td>定制内核</td>
 											<td><code>6.18.62-criu-cma</code>（1 vCPU，P = 4096 B），开启
 												<code>CHECKPOINT_RESTORE</code> / <code>USERFAULTFD</code> /
-												<code>KCMP</code> / <code>CMA</code> / <code>*_DIAG</code></td>
+												<code>KCMP</code> / <code>CMA</code> / <code>*_DIAG</code>
+											</td>
 										</tr>
 										<tr>
 											<td>CRIU 基线</td>
@@ -1769,7 +1771,8 @@ doomed = all_nodes - keep   # 逆序安全回收
 									<h3><span class="tag">256 组穷举结果</span></h3>
 									<p style="margin-bottom:0">第 1 层全量 4 基页，第 2、3 层枚举 16×16=256 种位掩码；核对 <b>1,024
 											页（4,194,304 B）0 字节偏差</b>，全部坍缩为单条 4 页 <code>PE_PRESENT</code> 且无
-										<code>parent</code> 链接。</p>
+										<code>parent</code> 链接。
+									</p>
 								</div>
 								<pre class="code xdense"><code data-trim class="language-text">
 # 源 guest (cec66e69) 仅传合并后 000003 至新 guest (24b26583)
@@ -1973,7 +1976,8 @@ pid=1001 generations=[2268, 2292] verdict=PASS
 								<ul>
 									<li><code>crit merge</code> 离线物化祖先页、解决偏移错位与跨层分裂（256 组穷举 + 零祖先跨内核恢复验证）</li>
 									<li><code>ckptd</code> 用祖先闭包并集 <code>H(S<sub>K</sub>)</code> 确定<b>目录级最小安全保留集</b>，其补集
-										<code>V \ H(S<sub>K</sub>)</code> 为可安全回收目录</li>
+										<code>V \ H(S<sub>K</sub>)</code> 为可安全回收目录
+									</li>
 								</ul>
 							</div>
 							<div class="card hot">
@@ -2007,7 +2011,8 @@ pid=1001 generations=[2268, 2292] verdict=PASS
 								<div class="card compact acc">
 									<h3><span class="tag">方向 1</span>崩溃一致的持久化提交清单（Manifest）</h3>
 									<p style="margin-bottom:0">引入带单调递增代次的提交清单并显式约束目录 <code>fsync</code> 顺序，通过原子替换清单消除
-										<code>ckptd</code> 原地替换两次 <code>rename</code> 之间的掉电窗口，并配套故障注入验证。</p>
+										<code>ckptd</code> 原地替换两次 <code>rename</code> 之间的掉电窗口，并配套故障注入验证。
+									</p>
 								</div>
 								<div class="card compact">
 									<h3><span class="tag">方向 2</span>基于净空间收益 ΔB 的自适应合并调度</h3>
@@ -2057,7 +2062,8 @@ pid=1001 generations=[2268, 2292] verdict=PASS
 									deduplication. <code>https://criu.org/</code></li>
 								<li><span class="n">[5]</span>Linux man-pages Project. <b>ptrace(2)</b>,
 									<b>setsid(2)</b>, <b>FUTEX_WAIT(2const)</b>.
-									<code>https://man7.org/linux/man-pages/</code></li>
+									<code>https://man7.org/linux/man-pages/</code>
+								</li>
 							</ul>
 							<div class="card compact acc">
 								<h3><span class="tag">目录索引</span>章节目录</h3>
