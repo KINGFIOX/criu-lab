@@ -55,3 +55,25 @@ Use the PID printed by `restore` to request two fresh reports as described in th
 - `bench` starts its own workers and writes CSV results for plain and compressed dumps, pre-dumps, and repeated snapshots. Use `python3 -m ckptd bench --help` for the required binary and output options. All mechanisms run by default; `--skip predump-read` omits the read-based pre-dump on kernels without `process_vm_readv`.
 
 See [daemon.py](ckptd/daemon.py) for the snapshot loop, [policy.py](ckptd/policy.py) for retention, and [store.py](ckptd/store.py) for the on-disk layout.
+
+## Damaged checkpoint metadata
+
+If checkpoint 3 depends on 2 and `000002/ckptd.json` is missing or malformed,
+`list` shows the error for 2 and marks both 2 and 3 as `restorable=False`.
+The default restore and `--before` can still select an eligible independent
+checkpoint 1. An explicit `--seq 2` or `--seq 3` fails without invoking CRIU.
+Check the reported sequence when restoring after a failure.
+
+The recorded parent must be an earlier checkpoint and the actual `parent`
+symlink must resolve to that directory. A standalone checkpoint must have
+no parent link. Manual merge checks the selected chain before calling CRIT.
+Operations that need the full inventory, including periodic retention and
+removal, stop on a missing or malformed record or a parent mismatch to avoid
+discarding an unknown dependency. These checks do not validate image contents
+or repair metadata.
+
+Run the isolated regression tests on Linux from this directory:
+
+```sh
+python3 -m unittest discover -s tests -p test_store_policy.py -v
+```
